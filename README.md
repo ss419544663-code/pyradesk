@@ -124,6 +124,8 @@ node dist/cli.js mcp
 
 You can also create custom multi-branch pyramids directly inside the Watchtower (**New pyramid run → Custom pyramid branches**) or pass any `.yaml` / `.json` blueprint file to `pyradesk run ./my-pyramid.yaml`.
 
+> **Blueprint note**: the engine accepts any tree, but the Watchtower pyramid view assumes the built-in shape (one L0, one L1, then L2/L3). Blueprints with several L1 nodes run correctly headless but are not drawn correctly in the pyramid view yet.
+
 ---
 
 ## MCP Server Integration

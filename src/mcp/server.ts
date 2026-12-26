@@ -28,7 +28,11 @@ const TOOLS = [
         driver: { type: "string", enum: ["mock", "openai", "codex-cli"], description: "Execution driver" },
         maxConcurrency: { type: "number", description: "Parallel worker pool size (1-16)" },
         autoApproveGates: { type: "boolean", description: "Auto-approve human gates for unattended runs" },
-        waitForStop: { type: "boolean", description: "Wait until run completes or pauses at a gate" },
+        waitForStop: { type: "boolean", description: "Wait until run completes, fails, or pauses at a gate" },
+        timeoutMs: {
+          type: "number",
+          description: "Optional timeout in ms when waitForStop=true (omit for no timeout)",
+        },
       },
     },
   },
@@ -91,7 +95,6 @@ export function startMcpStdioServer(store: PyraStore, scheduler: PyramidSchedule
     }
 
     if (req.id === undefined) {
-      // JSON-RPC notification (e.g. notifications/initialized)
       return;
     }
 
@@ -117,6 +120,7 @@ export function startMcpStdioServer(store: PyraStore, scheduler: PyramidSchedule
         const name = String(req.params?.name ?? "");
         const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
         let text = "";
+        let isError = false;
 
         if (name === "pyradesk_list_blueprints") {
           const list = loadBuiltInBlueprints().map((b) => ({
@@ -129,6 +133,10 @@ export function startMcpStdioServer(store: PyraStore, scheduler: PyramidSchedule
           text = JSON.stringify(list, null, 2);
         } else if (name === "pyradesk_start_run") {
           const bp = getBlueprintByIdOrPath(String(args.blueprintId || "global-trade-launch"));
+          const timeoutMs =
+            typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
+              ? args.timeoutMs
+              : undefined;
           let snap = scheduler.createRun({
             blueprint: bp,
             goal: args.goal ? String(args.goal) : undefined,
@@ -137,9 +145,27 @@ export function startMcpStdioServer(store: PyraStore, scheduler: PyramidSchedule
             autoApproveGates: Boolean(args.autoApproveGates),
           });
           if (args.waitForStop) {
-            snap = await scheduler.waitForRunEnd(snap.run.id, 30_000);
+            try {
+              snap = await scheduler.waitForRunEnd(snap.run.id, timeoutMs);
+            } catch (err: unknown) {
+              const partial = store.getRunSnapshot(snap.run.id) ?? snap;
+              text = JSON.stringify(
+                {
+                  error: err instanceof Error ? err.message : String(err),
+                  runId: partial.run.id,
+                  status: partial.run.status,
+                  totals: partial.totals,
+                  partialReport: renderRunMarkdownReport(partial),
+                },
+                null,
+                2
+              );
+              isError = true;
+            }
           }
-          text = JSON.stringify({ runId: snap.run.id, status: snap.run.status, totals: snap.totals }, null, 2);
+          if (!isError) {
+            text = JSON.stringify({ runId: snap.run.id, status: snap.run.status, totals: snap.totals }, null, 2);
+          }
         } else if (name === "pyradesk_get_run") {
           const snap = store.getRunSnapshot(String(args.runId));
           if (!snap) throw new Error(`Run "${args.runId}" not found`);
@@ -164,7 +190,7 @@ export function startMcpStdioServer(store: PyraStore, scheduler: PyramidSchedule
 
         writeResponse({
           id: req.id,
-          result: { content: [{ type: "text", text }] },
+          result: { content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) },
         });
         return;
       }

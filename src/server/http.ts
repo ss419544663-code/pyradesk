@@ -1,6 +1,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { DriverNameSchema, type RunSnapshot } from "../core/schema.js";
@@ -54,6 +55,18 @@ const MIME_TYPES: Record<string, string> = {
   ".ico": "image/x-icon",
 };
 
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
   const body = JSON.stringify(data);
   res.writeHead(status, {
@@ -94,6 +107,8 @@ export interface WatchtowerServer {
   server: http.Server;
   url: string;
   port: number;
+  host: string;
+  authToken: string | null;
   close(): Promise<void>;
 }
 
@@ -102,12 +117,68 @@ export async function startWatchtowerServer(opts: {
   scheduler: PyramidScheduler;
   host?: string;
   port?: number;
+  authToken?: string;
+  allowedOrigins?: string[];
 }): Promise<WatchtowerServer> {
   const host = opts.host ?? "127.0.0.1";
   const requestedPort = opts.port ?? 3847;
   const uiDir = resolveUiDistDir();
+  const loopbackOnly = isLoopbackHost(host);
 
-  // Track active SSE clients per runId (or "*" for all runs)
+  // Binding a non-loopback address mandates bearer token authentication
+  const authToken = loopbackOnly
+    ? (opts.authToken ?? null)
+    : (opts.authToken ?? process.env.PYRADESK_TOKEN ?? crypto.randomBytes(24).toString("hex"));
+
+  let actualPort = requestedPort;
+  let allowedHosts = new Set<string>();
+  let allowedOrigins = new Set<string>();
+
+  const refreshSecuritySets = (port: number) => {
+    actualPort = port;
+    allowedHosts = new Set<string>([
+      `127.0.0.1:${port}`,
+      `localhost:${port}`,
+      `[::1]:${port}`,
+    ]);
+    if (port === 80) {
+      allowedHosts.add("127.0.0.1");
+      allowedHosts.add("localhost");
+      allowedHosts.add("[::1]");
+    }
+    if (!loopbackOnly && host !== "0.0.0.0" && host !== "::") {
+      allowedHosts.add(`${host}:${port}`);
+      if (port === 80) allowedHosts.add(host);
+    }
+
+    allowedOrigins = new Set<string>([
+      `http://127.0.0.1:${port}`,
+      `http://localhost:${port}`,
+      `http://[::1]:${port}`,
+      ...(opts.allowedOrigins ?? []),
+    ]);
+    if (!loopbackOnly && host !== "0.0.0.0" && host !== "::") {
+      allowedOrigins.add(`http://${host}:${port}`);
+    }
+  };
+
+  const isHostAllowed = (rawHost: string | undefined): boolean => {
+    if (!rawHost) return false;
+    const h = rawHost.trim().toLowerCase();
+    if (loopbackOnly) {
+      return allowedHosts.has(h);
+    }
+    if (allowedHosts.has(h)) return true;
+    // For wildcard bind (0.0.0.0 / ::), still enforce strict host:port format matching actualPort
+    if (host === "0.0.0.0" || host === "::") {
+      const m = h.match(/^(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::(\d+))?$/);
+      if (!m) return false;
+      const portPart = m[2] ? Number(m[2]) : 80;
+      return portPart === actualPort;
+    }
+    return false;
+  };
+
   const sseClients = new Map<http.ServerResponse, string>();
 
   const onSchedulerEvent = (payload: { runId: string; event: unknown; snapshot: RunSnapshot | null }) => {
@@ -125,25 +196,60 @@ export async function startWatchtowerServer(opts: {
   opts.scheduler.on("event", onSchedulerEvent);
 
   const server = http.createServer(async (req, res) => {
-    const urlObj = new URL(req.url ?? "/", `http://${host}`);
-    const pathname = urlObj.pathname;
     const method = (req.method ?? "GET").toUpperCase();
 
-    // Local dev CORS support for Vite dev server on localhost only
-    const origin = req.headers.origin;
-    if (origin && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
-      res.setHeader("Access-Control-Allow-Origin", origin);
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    // 1. DNS Rebinding defense: strictly validate Host header on ALL requests
+    if (!isHostAllowed(req.headers.host)) {
+      sendJson(res, 421, { error: `Misdirected Host header: "${req.headers.host ?? ""}"` });
+      return;
     }
+
+    // 2. CSRF defense: reject any request carrying a non-allowlisted Origin immediately
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      const normalizedOrigin = origin.trim();
+      if (!allowedOrigins.has(normalizedOrigin)) {
+        sendJson(res, 403, { error: `Origin "${normalizedOrigin}" is not allowed` });
+        return;
+      }
+      res.setHeader("Access-Control-Allow-Origin", normalizedOrigin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    }
+
     if (method === "OPTIONS") {
       res.writeHead(204);
       res.end();
       return;
     }
 
+    const urlObj = new URL(req.url ?? "/", `http://${req.headers.host}`);
+    const pathname = urlObj.pathname;
+
+    // 3. Non-loopback bearer token gate on all API endpoints
+    if (authToken && pathname.startsWith("/api/")) {
+      const authHeader = req.headers.authorization ?? "";
+      const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      const queryToken = pathname.endsWith("/stream") ? (urlObj.searchParams.get("token") ?? "") : "";
+      const presented = bearer || queryToken;
+      if (!presented || !timingSafeEqualStr(presented, authToken)) {
+        sendJson(res, 401, { error: "Unauthorized: valid Bearer token required" });
+        return;
+      }
+    }
+
+    // 4. Strict Content-Type: application/json on ALL non-GET/HEAD requests (blocks simple-request CSRF)
+    if (method !== "GET" && method !== "HEAD") {
+      const rawCt = req.headers["content-type"] ?? "";
+      const mediaType = rawCt.split(";")[0]?.trim().toLowerCase() ?? "";
+      if (mediaType !== "application/json") {
+        sendJson(res, 415, { error: "Unsupported Media Type: Content-Type must be application/json" });
+        return;
+      }
+    }
+
     try {
-      // Health
       if (method === "GET" && pathname === "/api/health") {
         sendJson(res, 200, {
           ok: true,
@@ -155,14 +261,12 @@ export async function startWatchtowerServer(opts: {
         return;
       }
 
-      // Blueprints list
       if (method === "GET" && pathname === "/api/blueprints") {
         const blueprints = loadBuiltInBlueprints();
         sendJson(res, 200, { blueprints });
         return;
       }
 
-      // Runs list
       if (method === "GET" && pathname === "/api/runs") {
         const runs = opts.store.listRuns().map((r) => {
           const snap = opts.store.getRunSnapshot(r.id);
@@ -184,7 +288,6 @@ export async function startWatchtowerServer(opts: {
         return;
       }
 
-      // Create run
       if (method === "POST" && pathname === "/api/runs") {
         const rawBody = await readJsonBody(req);
         const body = CreateRunBodySchema.parse(rawBody);
@@ -209,7 +312,6 @@ export async function startWatchtowerServer(opts: {
         return;
       }
 
-      // Match /api/runs/:id/...
       const runMatch = pathname.match(/^\/api\/runs\/([a-zA-Z0-9_-]+)(?:\/(.*))?$/);
       if (runMatch) {
         const runId = runMatch[1]!;
@@ -294,7 +396,6 @@ export async function startWatchtowerServer(opts: {
         return;
       }
 
-      // Serve built Watchtower UI static assets
       const safeRel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
       const candidate = path.resolve(uiDir, safeRel);
       const insideUiDir = candidate.startsWith(uiDir);
@@ -330,13 +431,16 @@ export async function startWatchtowerServer(opts: {
   });
 
   const addr = server.address();
-  const actualPort = typeof addr === "object" && addr ? addr.port : requestedPort;
-  const url = `http://${host}:${actualPort}`;
+  const resolvedPort = typeof addr === "object" && addr ? addr.port : requestedPort;
+  refreshSecuritySets(resolvedPort);
+  const url = `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${resolvedPort}`;
 
   return {
     server,
     url,
-    port: actualPort,
+    port: resolvedPort,
+    host,
+    authToken,
     close: async () => {
       opts.scheduler.off("event", onSchedulerEvent);
       for (const client of sseClients.keys()) {

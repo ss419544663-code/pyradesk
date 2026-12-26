@@ -10,7 +10,8 @@
 
 - **横向物理隔离（`lateral_messages === 0`）**：每个底层 Agent 只独立负责 1 个原子子项，与同级完全隔离、绝不串话。
 - **唯一向上通道（`UpwardEnvelope` 强契约）**：每个节点只允许向直属上级交 1 份过 Zod 校验的压缩摘要 + 结构化指标 + 风险卡点，逐层归约不爆上下文。
-- **并发池限流 + SQLite WAL 断点持久化**：几十上百个子节点按并发上限（默认 4）安全排队调度，不撞 API 限速；任意节点支持**单点重跑**（仅刷新其向上祖先，绝不浪费已完成兄弟分支）。
+- **并发池限流 + 崩溃恢复 SQLite WAL 持久化**：几十上百个子节点按并发上限（默认 4）安全排队调度；服务重启时 `pyradesk up` 与 `resumeRun` 会自动将残留的 `running`/`queued` 节点重置为 `pending` 并续跑到完成；单点重跑受 attempt 令牌保护，绝不超并发或覆盖新结果。
+- **本地安全边界加固**：默认仅绑 `127.0.0.1`，全量校验 `Host`（防 DNS 重绑定）与 `Origin`（防 CSRF），非 GET 请求强校验 `Content-Type: application/json`，绑定非回环 `--host` 时自动生成启动 Bearer Token 强鉴权。
 - **人工门禁（Human Gate）**：任意关键中层节点（如外贸关税/专利合规主管）可自动暂停，在看台由人工决定「批准并向上传输 ↑」或附指令「打回重跑」。
 - **多引擎插拔 + 原生 MCP Server**：内置零 Key 高仿真模式（`mock`）、OpenAI / 兼容 API（`openai`）、本地 **Codex CLI**（`codex-cli`），并提供 stdio MCP 服务（`pyradesk mcp`）。
 

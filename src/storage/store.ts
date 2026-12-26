@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import type {
   NodeExecutionState,
@@ -8,6 +9,8 @@ import type {
   RunSnapshot,
   RunStatus,
 } from "../core/schema.js";
+
+const MAX_SNAPSHOT_EVENTS = 500;
 
 interface SqliteStatement {
   run(...params: unknown[]): { lastInsertRowid?: number | bigint; changes?: number };
@@ -41,6 +44,7 @@ function computeTotals(nodes: NodeExecutionState[]): RunSnapshot["totals"] {
   let pending = 0;
   let totalTokens = 0;
   let totalCostUsd = 0;
+  let hasUnknownCost = false;
 
   for (const n of nodes) {
     if (n.status === "approved") approved++;
@@ -51,7 +55,11 @@ function computeTotals(nodes: NodeExecutionState[]): RunSnapshot["totals"] {
 
     if (n.usage) {
       totalTokens += n.usage.totalTokens;
-      totalCostUsd += n.usage.costUsd;
+      if (n.usage.costUsd === null || n.usage.costUsd === undefined) {
+        hasUnknownCost = true;
+      } else {
+        totalCostUsd += n.usage.costUsd;
+      }
     }
   }
 
@@ -64,6 +72,7 @@ function computeTotals(nodes: NodeExecutionState[]): RunSnapshot["totals"] {
     pending,
     totalTokens,
     totalCostUsd: Number(totalCostUsd.toFixed(6)),
+    hasUnknownCost,
     lateralMessages: 0,
   };
 }
@@ -79,6 +88,7 @@ class SqlitePyraStore implements PyraStore {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSyncCtor(dbPath);
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     if (dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
       this.db.exec("PRAGMA synchronous = NORMAL;");
@@ -93,6 +103,7 @@ class SqlitePyraStore implements PyraStore {
         driver TEXT NOT NULL,
         model TEXT NOT NULL,
         max_concurrency INTEGER NOT NULL,
+        auto_approve_gates INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -126,14 +137,21 @@ class SqlitePyraStore implements PyraStore {
       );
       CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
     `);
+
+    // Forward-compatible migration for DBs created before auto_approve_gates column existed
+    const cols = this.db.prepare("PRAGMA table_info(runs)").all();
+    const hasAutoApprove = cols.some((c) => String(c.name) === "auto_approve_gates");
+    if (!hasAutoApprove) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN auto_approve_gates INTEGER NOT NULL DEFAULT 0;");
+    }
   }
 
   saveRun(run: RunRecord, nodes: NodeExecutionState[]): void {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO runs
-        (id, blueprint_id, blueprint_name, blueprint_name_zh, goal, driver, model, max_concurrency, status, created_at, updated_at, completed_at, blueprint_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        (id, blueprint_id, blueprint_name, blueprint_name_zh, goal, driver, model, max_concurrency, auto_approve_gates, status, created_at, updated_at, completed_at, blueprint_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         run.id,
@@ -144,6 +162,7 @@ class SqlitePyraStore implements PyraStore {
         run.driver,
         run.model,
         run.maxConcurrency,
+        run.autoApproveGates ? 1 : 0,
         run.status,
         run.createdAt,
         run.updatedAt,
@@ -234,9 +253,11 @@ class SqlitePyraStore implements PyraStore {
       gateNote: r.gate_note ? String(r.gate_note) : null,
     }));
 
+    // Fetch latest MAX_SNAPSHOT_EVENTS in descending order, then reverse to chronological order
     const eventRows = this.db
-      .prepare(`SELECT * FROM events WHERE run_id = ? ORDER BY id ASC LIMIT 500`)
-      .all(runId);
+      .prepare(`SELECT * FROM events WHERE run_id = ? ORDER BY id DESC LIMIT ?`)
+      .all(runId, MAX_SNAPSHOT_EVENTS)
+      .reverse();
     const events: RunEvent[] = eventRows.map((e) => ({
       id: Number(e.id),
       runId: String(e.run_id),
@@ -269,6 +290,7 @@ class SqlitePyraStore implements PyraStore {
       driver: String(row.driver) as RunRecord["driver"],
       model: String(row.model),
       maxConcurrency: Number(row.max_concurrency),
+      autoApproveGates: Boolean(Number(row.auto_approve_gates ?? 0)),
       status: String(row.status) as RunStatus,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
@@ -285,7 +307,7 @@ interface JsonStoreData {
   nextEventId: number;
 }
 
-class JsonFilePyraStore implements PyraStore {
+export class JsonFilePyraStore implements PyraStore {
   readonly backend = "json" as const;
   readonly dbPath: string;
   private data: JsonStoreData;
@@ -301,12 +323,18 @@ class JsonFilePyraStore implements PyraStore {
 
   private flush(): void {
     if (this.dbPath === ":memory:") return;
-    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-    fs.writeFileSync(this.dbPath, JSON.stringify(this.data, null, 2), "utf8");
+    const dir = path.dirname(this.dbPath);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = path.join(
+      dir,
+      `.${path.basename(this.dbPath)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`
+    );
+    fs.writeFileSync(tmpPath, JSON.stringify(this.data, null, 2), "utf8");
+    fs.renameSync(tmpPath, this.dbPath);
   }
 
   saveRun(run: RunRecord, nodes: NodeExecutionState[]): void {
-    this.data.runs[run.id] = run;
+    this.data.runs[run.id] = { ...run, autoApproveGates: Boolean(run.autoApproveGates) };
     this.data.nodes[run.id] = {};
     for (const n of nodes) {
       this.data.nodes[run.id]![n.nodeId] = n;
@@ -332,14 +360,19 @@ class JsonFilePyraStore implements PyraStore {
 
   appendEvent(event: Omit<RunEvent, "id">): RunEvent {
     const full: RunEvent = { ...event, id: this.data.nextEventId++ };
-    this.data.events[event.runId] = this.data.events[event.runId] ?? [];
-    this.data.events[event.runId]!.push(full);
+    const list = (this.data.events[event.runId] = this.data.events[event.runId] ?? []);
+    list.push(full);
+    if (list.length > MAX_SNAPSHOT_EVENTS) {
+      this.data.events[event.runId] = list.slice(-MAX_SNAPSHOT_EVENTS);
+    }
     this.flush();
     return full;
   }
 
   listRuns(): RunRecord[] {
-    return Object.values(this.data.runs).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return Object.values(this.data.runs)
+      .map((r) => ({ ...r, autoApproveGates: Boolean(r.autoApproveGates) }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   getRunSnapshot(runId: string): RunSnapshot | null {
@@ -348,8 +381,13 @@ class JsonFilePyraStore implements PyraStore {
     const nodes = Object.values(this.data.nodes[runId] ?? {}).sort(
       (a, b) => a.tier - b.tier || a.nodeId.localeCompare(b.nodeId)
     );
-    const events = this.data.events[runId] ?? [];
-    return { run, nodes, events, totals: computeTotals(nodes) };
+    const events = (this.data.events[runId] ?? []).slice(-MAX_SNAPSHOT_EVENTS);
+    return {
+      run: { ...run, autoApproveGates: Boolean(run.autoApproveGates) },
+      nodes,
+      events,
+      totals: computeTotals(nodes),
+    };
   }
 
   close(): void {
@@ -357,16 +395,18 @@ class JsonFilePyraStore implements PyraStore {
   }
 }
 
-export function createStore(dbPath?: string): PyraStore {
+export function createStore(dbPath?: string, opts?: { forceJson?: boolean }): PyraStore {
   const target = dbPath ?? process.env.PYRADESK_DB ?? path.resolve(process.cwd(), ".pyradesk", "pyradesk.db");
-  try {
-    const req = createRequire(import.meta.url);
-    const sqlite = req("node:sqlite") as { DatabaseSync?: new (filename: string) => SqliteDatabase };
-    if (sqlite?.DatabaseSync) {
-      return new SqlitePyraStore(target, sqlite.DatabaseSync);
+  if (!opts?.forceJson) {
+    try {
+      const req = createRequire(import.meta.url);
+      const sqlite = req("node:sqlite") as { DatabaseSync?: new (filename: string) => SqliteDatabase };
+      if (sqlite?.DatabaseSync) {
+        return new SqlitePyraStore(target, sqlite.DatabaseSync);
+      }
+    } catch {
+      // Graceful fallback on Node < 22.5 without node:sqlite
     }
-  } catch {
-    // Graceful fallback on Node < 22.5 without node:sqlite
   }
   const jsonPath = target === ":memory:" ? ":memory:" : target.replace(/\.db$/i, ".json");
   return new JsonFilePyraStore(jsonPath);

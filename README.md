@@ -10,7 +10,8 @@ Most multi-agent frameworks connect agents in a mesh or group chat. That works f
 
 - **Zero lateral crosstalk (`lateral_messages === 0`)** — Every leaf agent works on exactly one atomic sub-task in total isolation from siblings.
 - **Single upward transmission contract (`UpwardEnvelope`)** — Each node emits one Zod-validated, token-capped summary + structured metrics + blockers strictly to its direct parent.
-- **Bounded concurrency + SQLite WAL persistence** — Run 30–300 sub-tasks safely without hitting API rate limits, resume after restarts, and surgically re-run a single failed branch without re-executing completed siblings.
+- **Bounded concurrency + crash-safe SQLite WAL persistence** — Run 30–300 sub-tasks safely within a concurrency cap without hitting API rate limits; on restart, `pyradesk up` and `resumeRun` automatically recover orphaned `running`/`queued` nodes back to `pending` and resume to completion, and you can surgically re-run a single branch without re-executing completed siblings.
+- **Hardened local-first HTTP boundary** — Loopback-only by default with strict `Host` validation (DNS-rebinding defense), strict `Origin` allowlisting, `Content-Type: application/json` enforcement on mutations, and mandatory startup Bearer token when bound to a non-loopback `--host`.
 - **Human-in-the-loop gates** — Pause any department lead (L2/L1) in the live Watchtower to approve upward transmission or reject with operator directives.
 - **Pluggable drivers + native MCP server** — Run zero-key simulations (`mock`), OpenAI / OpenAI-compatible APIs (`openai`), local **Codex CLI** (`codex-cli`), or drive PyraDesk from Codex/Claude via stdio MCP (`pyradesk mcp`).
 
@@ -92,7 +93,7 @@ node dist/cli.js blueprints
 # Start Watchtower server on localhost (127.0.0.1:3847)
 node dist/cli.js up --port 3847
 
-# Headless CLI run using OpenAI or OpenAI-compatible endpoint
+# Headless CLI run using OpenAI or OpenAI-compatible endpoint (optional --timeout in ms; default unlimited)
 OPENAI_API_KEY=sk-... node dist/cli.js run global-trade-launch \
   --driver openai \
   --model gpt-4o-mini \
@@ -100,7 +101,7 @@ OPENAI_API_KEY=sk-... node dist/cli.js run global-trade-launch \
   --concurrency 4 \
   --auto-approve > dossier.md
 
-# Headless CLI run using local Codex CLI as each node's worker engine
+# Headless CLI run using local Codex CLI (passes prompt via stdin + reads --output-last-message)
 node dist/cli.js run repo-architecture-audit \
   --driver codex-cli \
   --goal "Audit TypeScript monorepo before v1.0 release" \
@@ -156,7 +157,7 @@ npm run build
 npm test
 ```
 
-Tests verify strict topology validation (rejecting cycles/multi-roots), physical sibling isolation (`lateral_messages === 0`), bounded worker concurrency, Human Gate reject/approve upward flow, SQLite WAL crash-restart durability (including UTF-8 CJK goals), HTTP/SSE endpoints, and stdio MCP calls.
+Tests verify strict topology validation (rejecting cycles/multi-roots), physical sibling isolation (`lateral_messages === 0`), attempt-guarded concurrency under concurrent `rerunNode` calls, mid-flight crash recovery with SQLite WAL restart + `resumeRun`, atomic JSON store fallback, latest-500 event pagination, envelope sanitization (`null`/nested metrics), CSRF/Host/Content-Type/Bearer-token HTTP hardening, OpenAI retry/pricing/reasoning-model handling, Windows `.cmd` Codex subprocess stdin/timeout handling, and CLI/MCP timeout + exit-code contracts.
 
 ## Roadmap
 

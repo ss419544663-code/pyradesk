@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const MAX_ENVELOPE_SUMMARY_CHARS = 1600;
+
 export const NodeStatusSchema = z.enum([
   "pending",
   "queued",
@@ -34,7 +36,7 @@ export const BlueprintNodeSchema = z.object({
   gate: z.boolean().optional().default(false),
   gateReason: z.string().optional(),
   gateReasonZh: z.string().optional(),
-  maxSummaryChars: z.number().int().positive().max(4000).optional(),
+  maxSummaryChars: z.number().int().positive().max(MAX_ENVELOPE_SUMMARY_CHARS).optional(),
 });
 export type BlueprintNode = z.infer<typeof BlueprintNodeSchema>;
 
@@ -57,7 +59,10 @@ export const UsageSchema = z.object({
   promptTokens: z.number().int().nonnegative(),
   completionTokens: z.number().int().nonnegative(),
   totalTokens: z.number().int().nonnegative(),
-  costUsd: z.number().nonnegative(),
+  /**
+   * Estimated USD cost, or null when model pricing is unknown (e.g. custom/unlisted models).
+   */
+  costUsd: z.number().nonnegative().nullable(),
   durationMs: z.number().int().nonnegative(),
 });
 export type Usage = z.infer<typeof UsageSchema>;
@@ -71,7 +76,7 @@ export const UpwardEnvelopeSchema = z.object({
   nodeId: z.string().min(1),
   parentId: z.string().nullable(),
   headline: z.string().min(1).max(120),
-  summary: z.string().min(1).max(1600),
+  summary: z.string().min(1).max(MAX_ENVELOPE_SUMMARY_CHARS),
   metrics: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
   data: z.record(z.string(), z.unknown()).default({}),
   artifacts: z.array(z.string()).default([]),
@@ -121,6 +126,7 @@ export interface RunRecord {
   driver: DriverName;
   model: string;
   maxConcurrency: number;
+  autoApproveGates: boolean;
   status: RunStatus;
   createdAt: string;
   updatedAt: string;
@@ -137,6 +143,7 @@ export interface RunEvent {
     | "run_started"
     | "run_paused"
     | "run_resumed"
+    | "run_recovered"
     | "run_completed"
     | "run_failed"
     | "node_queued"
@@ -165,6 +172,7 @@ export interface RunSnapshot {
     pending: number;
     totalTokens: number;
     totalCostUsd: number;
+    hasUnknownCost: boolean;
     lateralMessages: 0;
   };
 }
@@ -209,7 +217,6 @@ export function validatePyramidTopology(blueprint: Blueprint): ValidatedTopology
     }
   }
 
-  // BFS from root to compute tiers, ancestors, and detect cycles/disconnected nodes
   const nodesById = new Map<string, TopologyNode>();
   const queue: Array<{ id: string; tier: number; ancestors: string[] }> = [
     { id: root.id, tier: 0, ancestors: [] },
@@ -253,17 +260,141 @@ export function validatePyramidTopology(blueprint: Blueprint): ValidatedTopology
   return { rootId: root.id, maxTier, nodesById, tiers };
 }
 
+export function sanitizeMetrics(raw: unknown): Record<string, string | number | boolean> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, string | number | boolean> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (val === null || val === undefined) {
+      continue;
+    }
+    if (typeof val === "string" || typeof val === "boolean") {
+      out[key] = val;
+    } else if (typeof val === "number") {
+      if (Number.isFinite(val)) {
+        out[key] = val;
+      }
+    } else if (typeof val === "object") {
+      try {
+        out[key] = JSON.stringify(val);
+      } catch {
+        out[key] = String(val);
+      }
+    } else {
+      out[key] = String(val);
+    }
+  }
+  return out;
+}
+
+export interface SanitizeEnvelopeOptions {
+  nodeId?: string;
+  parentId?: string | null;
+  childrenMerged?: number;
+  maxSummaryChars?: number;
+  fallbackHeadline?: string;
+}
+
+/**
+ * Shared sanitizer for LLM / CLI / mock envelopes:
+ * - Drops null/undefined metric keys and JSON-stringifies nested metric objects
+ * - Fails explicitly if summary is missing or blank
+ * - Truncates summary to <= min(maxSummaryChars, MAX_ENVELOPE_SUMMARY_CHARS) BEFORE Zod validation
+ * - Enforces lateral_messages === 0
+ */
+export function sanitizeEnvelopePayload(
+  raw: unknown,
+  opts: SanitizeEnvelopeOptions = {}
+): Omit<UpwardEnvelope, "nodeId" | "parentId" | "lateral_messages" | "childrenMerged" | "createdAt"> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("Invalid envelope payload: expected a JSON object");
+  }
+  const obj = raw as Record<string, unknown>;
+
+  const rawSummary = typeof obj.summary === "string" ? obj.summary.trim() : "";
+  if (!rawSummary) {
+    throw new Error("Envelope summary is empty or missing");
+  }
+
+  const effectiveLimit = Math.max(
+    16,
+    Math.min(MAX_ENVELOPE_SUMMARY_CHARS, opts.maxSummaryChars ?? MAX_ENVELOPE_SUMMARY_CHARS)
+  );
+  const summary =
+    rawSummary.length > effectiveLimit
+      ? `${rawSummary.slice(0, effectiveLimit - 1).trimEnd()}…`
+      : rawSummary;
+
+  const rawHeadline =
+    typeof obj.headline === "string" && obj.headline.trim().length > 0
+      ? obj.headline.trim()
+      : opts.fallbackHeadline?.trim() || summary.split(/\r?\n/)[0] || "Completed node";
+  const headline = rawHeadline.length > 120 ? `${rawHeadline.slice(0, 119).trimEnd()}…` : rawHeadline;
+
+  const metrics = sanitizeMetrics(obj.metrics);
+  const data =
+    typeof obj.data === "object" && obj.data !== null && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : {};
+  const artifacts = Array.isArray(obj.artifacts)
+    ? obj.artifacts.filter((x) => x !== null && x !== undefined).map(String)
+    : [];
+  const blockers = Array.isArray(obj.blockers)
+    ? obj.blockers.filter((x) => x !== null && x !== undefined).map(String)
+    : [];
+  const confidence =
+    typeof obj.confidence === "number" && Number.isFinite(obj.confidence)
+      ? Math.max(0, Math.min(1, obj.confidence))
+      : 0.85;
+
+  return {
+    headline,
+    summary,
+    metrics,
+    data,
+    artifacts,
+    blockers,
+    confidence,
+  };
+}
+
+export function parseEnvelopeJson(
+  rawText: string,
+  opts: SanitizeEnvelopeOptions = {}
+): Omit<UpwardEnvelope, "nodeId" | "parentId" | "lateral_messages" | "childrenMerged" | "createdAt"> {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  if (!cleaned) {
+    throw new Error("Driver returned empty output; expected JSON envelope");
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to parse envelope JSON: ${detail}`);
+  }
+
+  return sanitizeEnvelopePayload(parsed, opts);
+}
+
 export function enforceEnvelopeBudget(
   envelope: UpwardEnvelope,
-  maxChars = 1200
+  maxChars = MAX_ENVELOPE_SUMMARY_CHARS
 ): UpwardEnvelope {
-  const trimmedSummary =
-    envelope.summary.length > maxChars
-      ? `${envelope.summary.slice(0, maxChars - 1).trimEnd()}…`
-      : envelope.summary;
+  const sanitized = sanitizeEnvelopePayload(envelope, { maxSummaryChars: maxChars });
   return UpwardEnvelopeSchema.parse({
-    ...envelope,
-    summary: trimmedSummary,
+    ...sanitized,
+    nodeId: envelope.nodeId,
+    parentId: envelope.parentId,
     lateral_messages: 0,
+    childrenMerged: envelope.childrenMerged ?? 0,
+    createdAt: envelope.createdAt || new Date().toISOString(),
   });
 }

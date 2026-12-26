@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { createStore } from "../src/storage/store.js";
@@ -8,7 +9,104 @@ import { startWatchtowerServer } from "../src/server/http.js";
 import { MockDriver } from "../src/drivers/mock.js";
 import { getBlueprintByIdOrPath } from "../src/core/blueprints.js";
 
-describe("HTTP Watchtower API & MCP Stdio Server", () => {
+function runCli(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const cliPath = path.resolve(process.cwd(), "dist/cli.js");
+    const child = spawn(process.execPath, [cliPath, ...args], {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d: string) => {
+      stdout += d;
+    });
+    child.stderr.on("data", (d: string) => {
+      stderr += d;
+    });
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+describe("HTTP Security Boundary (P0-1) & API Lifecycle", () => {
+  it("blocks evil Origin CSRF (403), non-JSON mutations (415), and foreign Host DNS rebinding (421)", async () => {
+    const store = createStore(":memory:");
+    const scheduler = new PyramidScheduler(store);
+    const wt = await startWatchtowerServer({ store, scheduler, host: "127.0.0.1", port: 0 });
+
+    try {
+      // Evil Origin + text/plain POST /api/runs must be rejected with 403 and NOT create any run
+      const evilPost = await fetch(`${wt.url}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain", Origin: "https://evil.example" },
+        body: JSON.stringify({ driver: "openai", maxConcurrency: 16, autoStart: false }),
+      });
+      assert.equal(evilPost.status, 403);
+      assert.equal(evilPost.headers.get("access-control-allow-origin"), null);
+      assert.equal(store.listRuns().length, 0);
+
+      // Same-origin / no-origin POST with text/plain must be rejected with 415
+      const nonJsonPost = await fetch(`${wt.url}/api/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: JSON.stringify({ autoStart: false }),
+      });
+      assert.equal(nonJsonPost.status, 415);
+      assert.equal(store.listRuns().length, 0);
+
+      // Foreign Host header (DNS rebinding) via raw node:http (fetch strips forbidden Host header per spec)
+      const rebindStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port: wt.port,
+            path: "/api/health",
+            method: "GET",
+            headers: { Host: "attacker.rebind.example" },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          }
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      assert.ok(rebindStatus === 421 || rebindStatus === 403, `Expected 421/403, got ${rebindStatus}`);
+    } finally {
+      await wt.close();
+      store.close();
+    }
+  });
+
+  it("enforces startup Bearer token when bound to a non-loopback host", async () => {
+    const store = createStore(":memory:");
+    const scheduler = new PyramidScheduler(store);
+    const wt = await startWatchtowerServer({ store, scheduler, host: "0.0.0.0", port: 0 });
+
+    try {
+      assert.ok(wt.authToken && wt.authToken.length >= 32, "Expected generated startup token");
+
+      const unauth = await fetch(`${wt.url}/api/health`);
+      assert.equal(unauth.status, 401);
+
+      const badToken = await fetch(`${wt.url}/api/health`, {
+        headers: { Authorization: "Bearer wrong-token" },
+      });
+      assert.equal(badToken.status, 401);
+
+      const goodToken = await fetch(`${wt.url}/api/health`, {
+        headers: { Authorization: `Bearer ${wt.authToken}` },
+      });
+      assert.equal(goodToken.status, 200);
+    } finally {
+      await wt.close();
+      store.close();
+    }
+  });
+
   it("serves health, blueprints, run lifecycle, gate approval, and markdown export", async () => {
     const store = createStore(":memory:");
     const scheduler = new PyramidScheduler(store);
@@ -22,7 +120,6 @@ describe("HTTP Watchtower API & MCP Stdio Server", () => {
       const bps = await fetch(`${wt.url}/api/blueprints`).then((r) => r.json());
       assert.ok(bps.blueprints.length >= 2);
 
-      // Launch fast mock run via scheduler directly for instant test speed, then drive via HTTP
       const bp = getBlueprintByIdOrPath("repo-architecture-audit");
       const created = scheduler.createRun({
         blueprint: bp,
@@ -36,7 +133,6 @@ describe("HTTP Watchtower API & MCP Stdio Server", () => {
       const paused = await scheduler.waitForRunEnd(created.run.id, 10_000);
       assert.equal(paused.run.status, "awaiting_gate");
 
-      // Approve gate via REST API
       const approvedRes = await fetch(`${wt.url}/api/runs/${created.run.id}/nodes/l2-security/approve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -54,6 +150,41 @@ describe("HTTP Watchtower API & MCP Stdio Server", () => {
       await wt.close();
       store.close();
     }
+  });
+});
+
+describe("CLI Exit Codes & Timeout (P1-9) + MCP Stdio Server", () => {
+  it("CLI run returns non-zero exit code when paused at gate or timed out, while still printing partial report", async () => {
+    // 1. Paused at Human Gate -> non-zero exit code (2) + report printed
+    const gated = await runCli([
+      "run",
+      "repo-architecture-audit",
+      "--db",
+      ":memory:",
+      "--driver",
+      "mock",
+      "--concurrency",
+      "8",
+    ]);
+    assert.notEqual(gated.code, 0, "awaiting_gate must exit non-zero");
+    assert.ok(gated.stdout.includes("PyraDesk Deliverable Report"));
+
+    // 2. Explicit tiny --timeout -> non-zero exit code (1) + partial report printed
+    const timedOut = await runCli([
+      "run",
+      "global-trade-launch",
+      "--db",
+      ":memory:",
+      "--driver",
+      "mock",
+      "--concurrency",
+      "1",
+      "--timeout",
+      "50",
+    ]);
+    assert.notEqual(timedOut.code, 0, "timeout must exit non-zero");
+    assert.ok(timedOut.stdout.includes("PyraDesk Deliverable Report"), "must output partial report on timeout");
+    assert.ok(timedOut.stderr.includes("Timed out"));
   });
 
   it("responds to MCP initialize, tools/list, and pyradesk_list_blueprints over stdio", async () => {
@@ -102,6 +233,8 @@ describe("HTTP Watchtower API & MCP Stdio Server", () => {
 
     const toolsResp = JSON.parse(lines[1]!);
     assert.equal(toolsResp.result.tools.length, 5);
+    const startTool = toolsResp.result.tools.find((t: { name: string }) => t.name === "pyradesk_start_run");
+    assert.ok(startTool.inputSchema.properties.timeoutMs, "MCP pyradesk_start_run must support optional timeoutMs");
 
     const callResp = JSON.parse(lines[2]!);
     const parsedList = JSON.parse(callResp.result.content[0].text);

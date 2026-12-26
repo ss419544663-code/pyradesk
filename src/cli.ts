@@ -27,17 +27,38 @@ function parseFlags(args: string[]): { positional: string[]; flags: Record<strin
   return { positional, flags };
 }
 
+function parseIntFlag(raw: string | boolean | undefined, name: string, fallback: number, min: number, max: number): number {
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`Invalid --${name} "${String(raw)}": expected integer in [${min}, ${max}]`);
+  }
+  return n;
+}
+
+function parseOptionalTimeoutMs(raw: string | boolean | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error(`Invalid --timeout "${String(raw)}": expected positive milliseconds`);
+  }
+  return Math.floor(n);
+}
+
 function printHelp(): void {
   console.log(`PyraDesk v0.1.0 — Strict Single-Upward Pyramid Multi-Agent Orchestrator
 
 Usage:
-  pyradesk demo [--port 3847]           Start Watchtower UI & auto-launch the 28-node Foreign Trade demo
-  pyradesk up [--port 3847] [--db path] Start Watchtower UI + REST/SSE server on 127.0.0.1
+  pyradesk demo [--port 3847] [--host 127.0.0.1]
+                                        Start Watchtower UI & auto-launch the 28-node Foreign Trade demo
+  pyradesk up [--port 3847] [--host 127.0.0.1] [--db path] [--token secret]
+                                        Start Watchtower UI + REST/SSE server (auto-resumes interrupted runs)
   pyradesk run <blueprint> [options]    Run a pyramid blueprint headlessly and print the Apex report
     --goal "<text>"                     Custom goal injected into all pyramid nodes
     --driver mock|openai|codex-cli      Execution driver (default: mock)
     --model "<name>"                    Override driver model
     --concurrency <1..16>               Parallel worker pool size (default: 4)
+    --timeout <ms>                      Optional hard timeout in ms (default: unlimited)
     --auto-approve                      Auto-approve Human Gates in headless mode
   pyradesk blueprints                   List built-in pyramid blueprints
   pyradesk mcp                          Start stdio MCP server for Codex / Claude / Antigravity
@@ -77,7 +98,8 @@ async function main(): Promise<void> {
     const driver = (typeof flags.driver === "string" ? flags.driver : "mock") as DriverName;
     const goal = typeof flags.goal === "string" ? flags.goal : blueprint.defaultGoal;
     const model = typeof flags.model === "string" ? flags.model : undefined;
-    const maxConcurrency = typeof flags.concurrency === "string" ? Number(flags.concurrency) : 4;
+    const maxConcurrency = parseIntFlag(flags.concurrency, "concurrency", 4, 1, 16);
+    const timeoutMs = parseOptionalTimeoutMs(flags.timeout);
     const autoApproveGates = Boolean(flags["auto-approve"]);
 
     scheduler.on("event", ({ event }: { event: { type: string; nodeId: string | null; message: string } }) => {
@@ -95,21 +117,45 @@ async function main(): Promise<void> {
       autoApproveGates,
     });
 
-    const finalSnap = await scheduler.waitForRunEnd(created.run.id, 180_000);
-    console.log(renderRunMarkdownReport(finalSnap));
-    if (finalSnap.run.status === "awaiting_gate") {
-      console.error(
-        `\n[pyradesk] Run paused at Human Gate. Re-run with --auto-approve or open Watchtower (\`pyradesk up\`) to approve run ${finalSnap.run.id}.`
-      );
+    try {
+      const finalSnap = await scheduler.waitForRunEnd(created.run.id, timeoutMs);
+      console.log(renderRunMarkdownReport(finalSnap));
+      if (finalSnap.run.status === "awaiting_gate") {
+        console.error(
+          `\n[pyradesk] Run paused at Human Gate. Re-run with --auto-approve or open Watchtower (\`pyradesk up\`) to approve run ${finalSnap.run.id}.`
+        );
+        process.exitCode = 2;
+      } else if (finalSnap.run.status === "failed") {
+        console.error(`\n[pyradesk] Run ${finalSnap.run.id} ended in failed state.`);
+        process.exitCode = 1;
+      }
+    } catch (err: unknown) {
+      // On timeout or fatal wait error, still emit the partial Markdown report before exiting non-zero
+      const partial = store.getRunSnapshot(created.run.id);
+      if (partial) {
+        console.log(renderRunMarkdownReport(partial));
+      }
+      console.error(`\n[pyradesk] ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
+    } finally {
+      scheduler.shutdown();
+      store.close();
     }
-    store.close();
     return;
   }
 
   if (cmd === "up" || cmd === "demo") {
-    const port = typeof flags.port === "string" ? Number(flags.port) : 3847;
+    const port = parseIntFlag(flags.port, "port", 3847, 0, 65535);
     const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
-    const wt = await startWatchtowerServer({ store, scheduler, host, port });
+    const authToken = typeof flags.token === "string" ? flags.token : undefined;
+
+    const wt = await startWatchtowerServer({ store, scheduler, host, port, authToken });
+
+    // Automatically recover and resume any runs left in `running` state before a previous crash
+    const recovered = scheduler.recoverInterruptedRuns();
+    if (recovered.length > 0) {
+      console.log(`Recovered and resumed ${recovered.length} interrupted run(s): ${recovered.join(", ")}`);
+    }
 
     if (cmd === "demo") {
       const existing = store.listRuns();
@@ -125,10 +171,14 @@ async function main(): Promise<void> {
       }
     }
 
-    console.log(`PyraDesk Watchtower running at ${wt.url} (storage: ${store.backend})`);
+    console.log(`PyraDesk Watchtower running at ${wt.url} (host: ${wt.host}, storage: ${store.backend})`);
+    if (wt.authToken) {
+      console.log(`Non-loopback auth enabled. Bearer token: ${wt.authToken}`);
+    }
     console.log(`Press Ctrl+C to stop.`);
 
     const shutdown = async () => {
+      scheduler.shutdown();
       await wt.close();
       store.close();
       process.exit(0);

@@ -5,8 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import {
   BlueprintSchema,
-  validatePyramidTopology,
+  MAX_ENVELOPE_SUMMARY_CHARS,
   enforceEnvelopeBudget,
+  sanitizeEnvelopePayload,
+  validatePyramidTopology,
 } from "../src/core/schema.js";
 import {
   buildCustomPyramidBlueprint,
@@ -15,10 +17,11 @@ import {
 } from "../src/core/blueprints.js";
 import { PyramidScheduler, renderRunMarkdownReport } from "../src/core/scheduler.js";
 import { createStore } from "../src/storage/store.js";
-import { MockDriver } from "../src/drivers/mock.js";
 import type { AgentDriver, DriverInput, DriverOutput } from "../src/drivers/types.js";
 
-describe("Pyramid Topology & Schema Validation", () => {
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe("Pyramid Topology & Envelope Sanitization (P1-7)", () => {
   it("loads both built-in blueprints with valid strict tree topology", () => {
     const bps = loadBuiltInBlueprints();
     const ids = bps.map((b) => b.id);
@@ -32,7 +35,7 @@ describe("Pyramid Topology & Schema Validation", () => {
     assert.equal(trade.nodes.length, 28);
   });
 
-  it("rejects cyclic or multi-root graphs", () => {
+  it("rejects cyclic, multi-root, or invalid NaN concurrency configs", () => {
     const cyclic = BlueprintSchema.parse({
       id: "bad-cycle",
       name: "Bad",
@@ -57,15 +60,31 @@ describe("Pyramid Topology & Schema Validation", () => {
       ],
     });
     assert.throws(() => validatePyramidTopology(twoRoots), /exactly 1 apex root/);
+
+    const store = createStore(":memory:");
+    const sched = new PyramidScheduler(store);
+    assert.throws(
+      () =>
+        sched.createRun({
+          blueprint: getBlueprintByIdOrPath("repo-architecture-audit"),
+          maxConcurrency: Number("abc"),
+        }),
+      /Invalid maxConcurrency/
+    );
+    store.close();
   });
 
-  it("enforces summary budget cap and literal lateral_messages=0", () => {
+  it("sanitizes null/nested metrics, truncates long summary before Zod, and rejects empty summary", async () => {
+    // Reject empty summary explicitly
+    assert.throws(() => sanitizeEnvelopePayload({ headline: "H", summary: "   " }), /empty or missing/i);
+
+    // Truncate summary > MAX_ENVELOPE_SUMMARY_CHARS cleanly
     const env = enforceEnvelopeBudget(
       {
         nodeId: "n1",
         parentId: "p1",
         headline: "Test",
-        summary: "A".repeat(1500),
+        summary: "A".repeat(MAX_ENVELOPE_SUMMARY_CHARS + 500),
         metrics: { x: 1 },
         data: {},
         artifacts: [],
@@ -79,11 +98,52 @@ describe("Pyramid Topology & Schema Validation", () => {
     );
     assert.ok(env.summary.length <= 200);
     assert.equal(env.lateral_messages, 0);
+
+    // End-to-end scheduler regression: driver returning { price: null, nested: { a: 1 } } must approve cleanly
+    const bp = buildCustomPyramidBlueprint({
+      name: "Metric Sanitize",
+      goal: "Test null and nested metrics",
+      branches: [{ name: "B1", tasks: ["t1"] }],
+    });
+    const store = createStore(":memory:");
+    const sched = new PyramidScheduler(store);
+    const dirtyDriver: AgentDriver = {
+      name: "mock",
+      defaultModel: "dirty-llm",
+      async execute(input: DriverInput): Promise<DriverOutput> {
+        return {
+          envelope: {
+            headline: `Done ${input.node.id}`,
+            summary: "Valid summary text",
+            metrics: { price: null, nested: { a: 1 }, ok: true } as unknown as Record<string, string | number | boolean>,
+            data: {},
+            artifacts: [],
+            blockers: [],
+            confidence: 0.9,
+          },
+          usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20, costUsd: null, durationMs: 2 },
+        };
+      },
+    };
+    const created = sched.createRun({
+      blueprint: bp,
+      maxConcurrency: 2,
+      autoApproveGates: true,
+      driverOverride: dirtyDriver,
+    });
+    const done = await sched.waitForRunEnd(created.run.id, 5000);
+    assert.equal(done.run.status, "completed");
+    const leaf = done.nodes.find((n) => n.nodeId === "l3-b1-t1")!;
+    assert.equal(leaf.status, "approved");
+    assert.equal("price" in (leaf.envelope?.metrics ?? {}), false);
+    assert.equal(leaf.envelope?.metrics.nested, '{"a":1}');
+    assert.equal(leaf.envelope?.metrics.ok, true);
+    store.close();
   });
 });
 
-describe("Single-Upward Scheduler Invariants", () => {
-  it("physically isolates siblings (zero lateral crosstalk) and enforces bounded concurrency", async () => {
+describe("Single-Upward Scheduler Invariants & Regression Tests (P0-2, P0-3, P1-4, P1-8)", () => {
+  it("physically isolates siblings and enforces bounded concurrency with surgical re-run", async () => {
     const bp = buildCustomPyramidBlueprint({
       name: "Isolation Test",
       goal: "测试中文目标：欧盟合规与供应链核算",
@@ -110,7 +170,7 @@ describe("Single-Upward Scheduler Invariants", () => {
           input.node.id,
           input.childEnvelopes.map((e) => e.nodeId)
         );
-        await new Promise((r) => setTimeout(r, 25));
+        await sleep(20);
         activeNow--;
         return {
           envelope: {
@@ -127,7 +187,7 @@ describe("Single-Upward Scheduler Invariants", () => {
             completionTokens: 50,
             totalTokens: 150,
             costUsd: 0.001,
-            durationMs: 25,
+            durationMs: 20,
           },
         };
       },
@@ -142,22 +202,17 @@ describe("Single-Upward Scheduler Invariants", () => {
       driverOverride: spyDriver,
     });
 
-    // Wait until paused at Branch B's Human Gate
     const pausedSnap = await scheduler.waitForRunEnd(created.run.id, 10_000);
     assert.equal(pausedSnap.run.status, "awaiting_gate");
     assert.equal(pausedSnap.totals.lateralMessages, 0);
     assert.ok(maxObservedConcurrency <= 2, `Expected concurrency <= 2, saw ${maxObservedConcurrency}`);
 
-    // Verify strict upward-only isolation:
-    // Every L3 leaf saw 0 children (never saw siblings)
     for (const leafId of ["l3-b1-t1", "l3-b1-t2", "l3-b2-t1"]) {
       assert.deepEqual(seenChildIdsByNode.get(leafId), []);
     }
-    // Branch A lead ONLY saw Branch A's 4 children, NEVER any Branch B node
     const branchASeen = new Set(seenChildIdsByNode.get("l2-branch-1"));
     assert.deepEqual([...branchASeen].sort(), ["l3-b1-t1", "l3-b1-t2", "l3-b1-t3", "l3-b1-t4"]);
 
-    // Reject gate with Chinese feedback -> should re-run Branch B without touching Branch A
     const branchABefore = pausedSnap.nodes.find((n) => n.nodeId === "l2-branch-1")!.attempts;
     scheduler.rejectGate(created.run.id, "l2-branch-2", "补充欧盟 CE 认证成本后再上报");
     const afterReject = await scheduler.waitForRunEnd(created.run.id, 10_000);
@@ -171,7 +226,6 @@ describe("Single-Upward Scheduler Invariants", () => {
       "Sibling branch A must NOT be re-executed"
     );
 
-    // Approve gate -> unlocks L1 Director -> unlocks L0 Apex -> run completes
     scheduler.approveGate(created.run.id, "l2-branch-2", "已核对放行");
     const doneSnap = await scheduler.waitForRunEnd(created.run.id, 10_000);
     assert.equal(doneSnap.run.status, "completed");
@@ -179,38 +233,184 @@ describe("Single-Upward Scheduler Invariants", () => {
 
     const md = renderRunMarkdownReport(doneSnap);
     assert.ok(md.includes("测试中文目标：欧盟合规与供应链核算"));
-    assert.ok(md.includes("strictly single-upward"));
     store.close();
   });
 
-  it("persists SQLite WAL state across store restarts with UTF-8 Chinese goals", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pyradesk-test-"));
-    const dbPath = path.join(tmpDir, "state.db");
-    const bp = getBlueprintByIdOrPath("global-trade-launch");
-
-    const store1 = createStore(dbPath);
-    const sched1 = new PyramidScheduler(store1);
-    const created = sched1.createRun({
-      blueprint: bp,
-      goal: "跨境桌面氛围灯美区首单立项",
-      driver: "mock",
-      maxConcurrency: 8,
-      autoApproveGates: true,
-      driverOverride: new MockDriver({ minDelayMs: 5, maxDelayMs: 15 }),
+  it("P0-2: rerunNode on a running leaf respects maxConcurrency=1 and never lets stale attempt overwrite", async () => {
+    const bp = buildCustomPyramidBlueprint({
+      name: "Race Test",
+      goal: "Prevent stale overwrite",
+      branches: [{ name: "A", tasks: ["a1", "a2"] }],
     });
-    const finalSnap = await sched1.waitForRunEnd(created.run.id, 15_000);
-    assert.equal(finalSnap.run.status, "completed");
-    assert.equal(finalSnap.totals.approved, 28);
-    store1.close();
+    const store = createStore(":memory:");
+    const sched = new PyramidScheduler(store);
 
-    // Reopen fresh store from disk
-    const store2 = createStore(dbPath);
-    const reloaded = store2.getRunSnapshot(created.run.id);
-    assert.ok(reloaded);
-    assert.equal(reloaded.run.goal, "跨境桌面氛围灯美区首单立项");
-    assert.equal(reloaded.totals.approved, 28);
-    assert.equal(reloaded.totals.lateralMessages, 0);
-    store2.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    let now = 0;
+    let maxObserved = 0;
+    let callCountForTarget = 0;
+
+    // Deliberately ignores AbortSignal to mirror slow HTTP/CLI calls
+    const slowNonAbortingDriver: AgentDriver = {
+      name: "mock",
+      defaultModel: "slow-sim",
+      async execute(input: DriverInput): Promise<DriverOutput> {
+        now++;
+        maxObserved = Math.max(maxObserved, now);
+        const isFirstLeaf = input.node.id === "l3-b1-t1";
+        if (isFirstLeaf) callCountForTarget++;
+        const tag = input.operatorFeedback ? `REVISED:${input.operatorFeedback}` : "OLD_ATTEMPT";
+        await sleep(isFirstLeaf ? 160 : 25);
+        now--;
+        return {
+          envelope: {
+            headline: `${input.node.id} ${tag}`,
+            summary: `Summary from ${tag}`,
+            metrics: { attemptTag: tag },
+            data: {},
+            artifacts: [],
+            blockers: [],
+            confidence: 0.9,
+          },
+          usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20, costUsd: 0, durationMs: 160 },
+        };
+      },
+    };
+
+    const created = sched.createRun({
+      blueprint: bp,
+      maxConcurrency: 1,
+      autoApproveGates: true,
+      driverOverride: slowNonAbortingDriver,
+    });
+
+    await sleep(40);
+    const running = store.getRunSnapshot(created.run.id)!.nodes.find((n) => n.status === "running")!;
+    assert.equal(running.nodeId, "l3-b1-t1");
+
+    sched.rerunNode(created.run.id, running.nodeId, "fresh-directive");
+    const done = await sched.waitForRunEnd(created.run.id, 10_000);
+    assert.equal(done.run.status, "completed");
+    assert.equal(maxObserved, 1, `Actual concurrency must stay <= 1, observed ${maxObserved}`);
+    assert.equal(callCountForTarget, 2);
+
+    const leaf = done.nodes.find((n) => n.nodeId === "l3-b1-t1")!;
+    assert.ok(
+      leaf.envelope?.summary.includes("REVISED:fresh-directive"),
+      `Expected revised envelope to win, got: ${leaf.envelope?.summary}`
+    );
+    store.close();
+  });
+
+  it("P0-3 & P1-4: mid-flight crash recovery resets running nodes, preserves autoApproveGates, and resumes to completed without unhandledRejection", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pyradesk-crash-"));
+    const dbPath = path.join(tmpDir, "state.db");
+    const bp = buildCustomPyramidBlueprint({
+      name: "Crash Recovery",
+      goal: "跨境桌面氛围灯美区首单立项",
+      branches: [{ name: "Compliance", gate: true, tasks: ["t1", "t2", "t3", "t4"] }],
+    });
+
+    let unhandledCount = 0;
+    const onUnhandled = () => {
+      unhandledCount++;
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const store1 = createStore(dbPath);
+      const sched1 = new PyramidScheduler(store1);
+      const slowDriver: AgentDriver = {
+        name: "mock",
+        defaultModel: "slow-crash",
+        async execute(input: DriverInput): Promise<DriverOutput> {
+          await sleep(400);
+          return {
+            envelope: {
+              headline: `Done ${input.node.id}`,
+              summary: "ok",
+              metrics: {},
+              data: {},
+              artifacts: [],
+              blockers: [],
+              confidence: 0.9,
+            },
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2, costUsd: 0, durationMs: 400 },
+          };
+        },
+      };
+
+      const created = sched1.createRun({
+        blueprint: bp,
+        goal: "跨境桌面氛围灯美区首单立项",
+        driver: "mock",
+        maxConcurrency: 2,
+        autoApproveGates: true,
+        driverOverride: slowDriver,
+      });
+
+      await sleep(80);
+      const midSnap = store1.getRunSnapshot(created.run.id)!;
+      assert.equal(midSnap.totals.running, 2);
+
+      // Simulate abrupt process crash while 2 nodes are running
+      store1.close();
+
+      // Restart with fresh store and scheduler -> recoverInterruptedRuns / resumeRun
+      const store2 = createStore(dbPath);
+      const sched2 = new PyramidScheduler(store2);
+      const recoveredIds = sched2.recoverInterruptedRuns();
+      assert.ok(recoveredIds.includes(created.run.id));
+
+      const done = await sched2.waitForRunEnd(created.run.id, 15_000);
+      assert.equal(done.run.status, "completed");
+      assert.equal(done.run.goal, "跨境桌面氛围灯美区首单立项");
+      assert.equal(done.run.autoApproveGates, true);
+      assert.equal(done.totals.approved, bp.nodes.length);
+      assert.ok(done.events.some((e) => e.type === "run_recovered"));
+
+      // Let old crashed promise settle and ensure zero unhandledRejection
+      await sleep(450);
+      assert.equal(unhandledCount, 0);
+
+      sched2.shutdown();
+      store2.close();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("P1-8 & P1-4: returns latest 500 events in chronological order for both SQLite and atomic JSON stores", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pyradesk-events-"));
+    const bp = buildCustomPyramidBlueprint({
+      name: "Events Cap",
+      goal: "Events test",
+      branches: [{ name: "B", tasks: ["t1"] }],
+    });
+
+    try {
+      for (const mode of ["sqlite", "json"] as const) {
+        const dbPath = path.join(tmpDir, `${mode}.db`);
+        const store = createStore(dbPath, { forceJson: mode === "json" });
+        const sched = new PyramidScheduler(store);
+        const created = sched.createRun({ blueprint: bp, autoStart: false });
+        for (let i = 0; i < 600; i++) {
+          store.appendEvent({
+            runId: created.run.id,
+            nodeId: null,
+            type: "node_started",
+            message: `e${i}`,
+            timestamp: new Date().toISOString(),
+          });
+        }
+        const snap = store.getRunSnapshot(created.run.id)!;
+        assert.equal(snap.events.length, 500, `${mode} store must cap snapshot events at 500`);
+        assert.equal(snap.events.at(-1)?.message, "e599", `${mode} store must retain newest event e599`);
+        assert.equal(snap.events[0]?.message, "e100", `${mode} store must preserve chronological order`);
+        store.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

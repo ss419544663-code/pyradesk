@@ -506,7 +506,10 @@ export function App() {
               <strong>{(snapshot.totals.totalTokens / 1000).toFixed(1)}k</strong> tok
             </span>
             <span className="metric-item mono">
-              <strong>${snapshot.totals.totalCostUsd.toFixed(3)}</strong>
+              <strong>
+                ${snapshot.totals.totalCostUsd.toFixed(3)}
+                {snapshot.totals.hasUnknownCost ? "+" : ""}
+              </strong>
             </span>
           </div>
         )}
@@ -989,7 +992,14 @@ export function App() {
                 </span>
                 <button
                   className="btn quiet"
-                  disabled={busyAction}
+                  disabled={busyAction || selectedState.status === "running"}
+                  title={
+                    selectedState.status === "running"
+                      ? lang === "zh"
+                        ? "节点执行中，完成后可重跑"
+                        : "Node is currently running"
+                      : undefined
+                  }
                   onClick={() =>
                     runAction(`/api/runs/${snapshot.run.id}/nodes/${selectedState.nodeId}/rerun`, {
                       feedback: feedback.trim() || undefined,
@@ -1019,7 +1029,13 @@ export function App() {
                 <div className="stat-mini">
                   <div className="k">{lang === "zh" ? "成本" : "Cost"}</div>
                   <div className="v">
-                    {selectedState.usage ? `$${selectedState.usage.costUsd.toFixed(4)}` : "—"}
+                    {selectedState.usage
+                      ? selectedState.usage.costUsd === null
+                        ? lang === "zh"
+                          ? "未知"
+                          : "unknown"
+                        : `$${selectedState.usage.costUsd.toFixed(4)}`
+                      : "—"}
                   </div>
                 </div>
               </div>

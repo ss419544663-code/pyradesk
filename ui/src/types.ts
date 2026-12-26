@@ -58,7 +58,7 @@ export interface NodeExecutionState {
     promptTokens: number;
     completionTokens: number;
     totalTokens: number;
-    costUsd: number;
+    costUsd: number | null;
     durationMs: number;
   } | null;
   error: string | null;
@@ -117,6 +117,7 @@ export interface RunSnapshot {
     pending: number;
     totalTokens: number;
     totalCostUsd: number;
+    hasUnknownCost?: boolean;
     lateralMessages: 0;
   };
 }

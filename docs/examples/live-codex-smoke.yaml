@@ -1,0 +1,35 @@
+id: live-codex-smoke
+name: Live Codex Smoke Test
+version: "1.0.0"
+category: software-engineering
+description: 5-node pyramid used to verify the codex-cli driver against a real Codex backend.
+defaultGoal: "Decide whether a small open-source CLI tool is ready for its first public release"
+envelopeBudgetTokens: 200
+nodes:
+  - id: l0-verdict
+    parentId: null
+    title: Release Verdict
+    role: Apex
+    prompt: Merge the two track envelopes for "{{goal}}" into a one-paragraph go/no-go verdict.
+  - id: l1-quality
+    parentId: l0-verdict
+    title: Quality Track
+    role: Track Lead
+    prompt: Summarize the testing evidence envelope for "{{goal}}" into top 2 quality risks.
+  - id: l1-docs
+    parentId: l0-verdict
+    title: Docs Track (Human Gate)
+    role: Track Lead
+    gate: true
+    gateReason: "Human sign-off on documentation claims before release."
+    prompt: Summarize the documentation evidence envelope for "{{goal}}" into top 2 doc gaps.
+  - id: l2-tests
+    parentId: l1-quality
+    title: Test Coverage Check
+    role: Worker
+    prompt: List 3 concrete things to verify about automated test coverage for "{{goal}}".
+  - id: l2-readme
+    parentId: l1-docs
+    title: README Check
+    role: Worker
+    prompt: List 3 concrete things a first-time user needs in a README for "{{goal}}".

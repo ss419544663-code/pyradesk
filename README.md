@@ -15,6 +15,8 @@ Most multi-agent frameworks connect agents in a mesh or group chat. That works f
 - **Human-in-the-loop gates** — Pause any department lead (L2/L1) in the live Watchtower to approve upward transmission or reject with operator directives.
 - **Pluggable drivers + native MCP server** — Run zero-key simulations (`mock`), OpenAI / OpenAI-compatible APIs (`openai`), local **Codex CLI** (`codex-cli`), or drive PyraDesk from Codex/Claude via stdio MCP (`pyradesk mcp`).
 
+> **Live-tested**: the `codex-cli` driver has been run end-to-end against a real Codex CLI (ChatGPT sign-in), see [docs/codex-live-sample.md](docs/codex-live-sample.md). The `openai` driver is protocol-tested only; it has not been run against a live endpoint yet.
+
 ![PyraDesk Watchtower Console](docs/watchtower.png)
 
 ---

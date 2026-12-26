@@ -15,6 +15,8 @@
 - **人工门禁（Human Gate）**：任意关键中层节点（如外贸关税/专利合规主管）可自动暂停，在看台由人工决定「批准并向上传输 ↑」或附指令「打回重跑」。
 - **多引擎插拔 + 原生 MCP Server**：内置零 Key 高仿真模式（`mock`）、OpenAI / 兼容 API（`openai`）、本地 **Codex CLI**（`codex-cli`），并提供 stdio MCP 服务（`pyradesk mcp`）。
 
+> **已实测**：`codex-cli` 驱动已用真实 Codex CLI（ChatGPT 账号登录）端到端跑通，见 [docs/codex-live-sample.md](docs/codex-live-sample.md)。`openai` 驱动目前仅通过协议级单测，尚未接真实线上端点实测。
+
 ![PyraDesk 中文作战看台](docs/watchtower-zh.png)
 
 ---

@@ -1,0 +1,165 @@
+id: repo-architecture-audit
+name: Repo Architecture & Security Audit
+nameZh: 代码库多模块深度审计金字塔
+version: "1.0.0"
+category: software-engineering
+description: Fan out a multi-branch software audit across 19 isolated specialist agents covering Security (Human Gate), Architecture, Reliability, and Developer Experience.
+descriptionZh: 将复杂代码库审计拆解为 19 个横向隔离的专家 Agent（安全门禁、架构、可靠性、开发体验），单向上报形成重构路线图。
+defaultGoal: "Audit TypeScript monorepo before v1.0 public open-source release"
+defaultGoalZh: "开源 v1.0 发布前全仓架构与安全审计"
+envelopeBudgetTokens: 300
+nodes:
+  - id: l0-audit-apex
+    parentId: null
+    title: Release Readiness Verdict
+    titleZh: 发布就绪总审结论（Apex）
+    role: Release Gatekeeper
+    roleZh: 发布总审决策节点
+    prompt: Produce a final v1.0 release readiness verdict with P0/P1 action checklist and estimated fix effort for "{{goal}}".
+
+  - id: l1-principal
+    parentId: l0-audit-apex
+    title: Principal Systems Reviewer
+    titleZh: 首席架构总汇节点
+    role: Cross-Track Reducer
+    roleZh: 跨维度归约节点
+    prompt: Merge Security, Architecture, Reliability, and DX envelopes for "{{goal}}" into a prioritized remediation backlog.
+
+  - id: l2-security
+    parentId: l1-principal
+    title: Security & Supply Chain
+    titleZh: 安全与供应链主管
+    role: Track Lead (Human Gate)
+    roleZh: 安全主管（人工门禁）
+    gate: true
+    gateReason: "Review critical findings (secrets, auth boundaries, supply-chain CVEs) before approving release readiness."
+    gateReasonZh: "放行前需人工复核密钥扫描、权限边界与高危依赖漏洞清单。"
+    prompt: Consolidate all 4 security leaf envelopes for "{{goal}}" into severity-ranked security blockers.
+
+  - id: l2-architecture
+    parentId: l1-principal
+    title: Architecture & Modularity
+    titleZh: 架构与模块边界主管
+    role: Track Lead
+    roleZh: 架构主管
+    prompt: Consolidate the 3 architecture leaf envelopes for "{{goal}}" into coupling risks and boundary recommendations.
+
+  - id: l2-reliability
+    parentId: l1-principal
+    title: Reliability & Testing
+    titleZh: 可靠性与测试主管
+    role: Track Lead
+    roleZh: 质量与测试主管
+    prompt: Consolidate the 3 reliability leaf envelopes for "{{goal}}" into test coverage gaps and resilience improvements.
+
+  - id: l2-dx
+    parentId: l1-principal
+    title: Docs & Developer UX
+    titleZh: 文档与开发者体验主管
+    role: Track Lead
+    roleZh: 开源体验主管
+    prompt: Consolidate the 3 DX leaf envelopes for "{{goal}}" into onboarding friction fixes and OSS repo hygiene items.
+
+  - id: l3-sec-secrets
+    parentId: l2-security
+    title: Secret & PII Leak Scan
+    titleZh: 密钥与敏感信息扫描
+    role: Security Worker
+    roleZh: 原子执行 Agent
+    prompt: Check codebase patterns for hardcoded tokens, keys, local paths, or PII leaks in "{{goal}}".
+
+  - id: l3-sec-deps
+    parentId: l2-security
+    title: Dependency CVE Audit
+    titleZh: 第三方依赖漏洞审计
+    role: Security Worker
+    roleZh: 原子执行 Agent
+    prompt: Inspect dependency tree surface, outdated packages, and transitive CVE exposure for "{{goal}}".
+
+  - id: l3-sec-auth
+    parentId: l2-security
+    title: Input & Boundary Validation
+    titleZh: 输入校验与权限边界
+    role: Security Worker
+    roleZh: 原子执行 Agent
+    prompt: Audit command execution, file path handling, and API schema validation boundaries for "{{goal}}".
+
+  - id: l3-sec-sandbox
+    parentId: l2-security
+    title: Network & Bind Safety
+    titleZh: 网络绑定与暴露面检查
+    role: Security Worker
+    roleZh: 原子执行 Agent
+    prompt: Verify localhost-only default binding, CORS policy, and untrusted prompt isolation for "{{goal}}".
+
+  - id: l3-arc-deps
+    parentId: l2-architecture
+    title: Module Coupling Graph
+    titleZh: 模块耦合与循环依赖
+    role: Architecture Worker
+    roleZh: 原子执行 Agent
+    prompt: Evaluate core engine vs UI vs storage separation and circular dependency risks in "{{goal}}".
+
+  - id: l3-arc-types
+    parentId: l2-architecture
+    title: Type Safety & Contracts
+    titleZh: 强类型与契约一致性
+    role: Architecture Worker
+    roleZh: 原子执行 Agent
+    prompt: Audit TypeScript strictness, runtime schema parity, and API contract durability in "{{goal}}".
+
+  - id: l3-arc-perf
+    parentId: l2-architecture
+    title: Memory & Concurrency
+    titleZh: 并发调度与内存上限
+    role: Architecture Worker
+    roleZh: 原子执行 Agent
+    prompt: Review concurrency caps, stream backpressure, and database write contention for "{{goal}}".
+
+  - id: l3-rel-unit
+    parentId: l2-reliability
+    title: Invariant Unit Coverage
+    titleZh: 核心不变量单测覆盖
+    role: Reliability Worker
+    roleZh: 原子执行 Agent
+    prompt: Audit whether critical system invariants and failure paths have deterministic unit tests in "{{goal}}".
+
+  - id: l3-rel-crash
+    parentId: l2-reliability
+    title: Crash & Resume Recovery
+    titleZh: 断点恢复与幂等性核查
+    role: Reliability Worker
+    roleZh: 原子执行 Agent
+    prompt: Evaluate database durability, restart recovery, and retry idempotency in "{{goal}}".
+
+  - id: l3-rel-ci
+    parentId: l2-reliability
+    title: Cross-OS CI Matrix
+    titleZh: 跨平台 CI 矩阵验证
+    role: Reliability Worker
+    roleZh: 原子执行 Agent
+    prompt: Check Windows/macOS/Linux path handling, UTF-8 CLI output, and GitHub Actions CI gates for "{{goal}}".
+
+  - id: l3-dx-quickstart
+    parentId: l2-dx
+    title: 60-Second Quickstart
+    titleZh: 60 秒零配置上手验证
+    role: DX Worker
+    roleZh: 原子执行 Agent
+    prompt: Evaluate cold-start installation friction, zero-API-key demo mode, and CLI help clarity in "{{goal}}".
+
+  - id: l3-dx-docs
+    parentId: l2-dx
+    title: README & Architecture Docs
+    titleZh: 英文主文档与架构图
+    role: DX Worker
+    roleZh: 原子执行 Agent
+    prompt: Check README value proposition, architecture diagrams, screenshots, and bilingual clarity in "{{goal}}".
+
+  - id: l3-dx-oss
+    parentId: l2-dx
+    title: License & Contribution Files
+    titleZh: 开源协议与协作规范
+    role: DX Worker
+    roleZh: 原子执行 Agent
+    prompt: Verify MIT LICENSE, CONTRIBUTING.md, SECURITY.md, issue templates, and package.json metadata for "{{goal}}".

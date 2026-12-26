@@ -1,0 +1,244 @@
+id: global-trade-launch
+name: Global Trade Export Launch
+nameZh: 外贸出口立项调研金字塔
+version: "1.0.0"
+category: foreign-trade
+description: Decompose a cross-border export product launch into 28 strictly isolated atomic agents across Market, Supply Chain, Customs Compliance (Human Gate), and Unit Economics.
+descriptionZh: 将跨境外贸新品出口立项拆解为 28 个横向隔离的原子 Agent（市场、供应链、关税合规门禁、物流净利），单向上报至顶层立项总决算书。
+defaultGoal: "Export rechargeable aluminum LED desk lamp to US & EU markets (2027 Q1 initial batch)"
+defaultGoalZh: "欧美桌面充电铝制台灯出口立项 · 2027 Q1 首单评估"
+envelopeBudgetTokens: 300
+nodes:
+  # L0 Apex
+  - id: l0-apex
+    parentId: null
+    title: Apex Export Dossier
+    titleZh: 顶层立项总决算书（Apex）
+    role: Executive Decision Synthesizer
+    roleZh: 老板拍板决算器
+    prompt: Synthesize the L1 director package into a final Go/No-Go export launch dossier with target FOB, landed cost, retail band, compliance calendar, initial batch budget, and top 3 risk mitigations for "{{goal}}".
+
+  # L1 Program Director
+  - id: l1-director
+    parentId: l0-apex
+    title: Export Program Director
+    titleZh: 外贸项目总控汇总器
+    role: Cross-Department Reducer
+    roleZh: 跨部门总控归约节点
+    prompt: Merge the 4 L2 department envelopes (Market, Supply Chain, Compliance, Unit Economics) into one reconciled pre-launch executive brief for "{{goal}}". Flag any conflict between FOB cost, duty rate, and retail margin.
+
+  # L2 Department Leads (4 branches)
+  - id: l2-market
+    parentId: l1-director
+    title: Market & Competitors
+    titleZh: 市场与竞品主管
+    role: Department Lead
+    roleZh: 市场调研主管
+    prompt: Aggregate all 6 L3 market research envelopes for "{{goal}}" into target price band, core differentiation angle, and launch channel priority.
+
+  - id: l2-supply
+    parentId: l1-director
+    title: Supply Chain & Factory
+    titleZh: 供应链询盘主管
+    role: Department Lead
+    roleZh: 供应链主管
+    prompt: Aggregate all 6 L3 sourcing envelopes for "{{goal}}" into recommended FOB price, MOQ, tooling/sample lead time, and backup supplier score.
+
+  - id: l2-compliance
+    parentId: l1-director
+    title: Customs & Compliance
+    titleZh: 关税与合规主管
+    role: Department Lead (Human Gate)
+    roleZh: 合规主管（人工门禁）
+    gate: true
+    gateReason: "Verify tariff impact, mandatory certifications (UL/FCC/CE), and design patent clearance before releasing to executive summary."
+    gateReasonZh: "放行前需人工确认综合关税率、UL/FCC/CE 认证预算及外观专利排雷方案。"
+    prompt: Aggregate all 5 L3 customs, certification, and IP envelopes for "{{goal}}" into total landed tariff exposure, mandatory certification budget/timeline, and patent blockers.
+
+  - id: l2-logistics
+    parentId: l1-director
+    title: Logistics & Unit Econ
+    titleZh: 物流与净利主管
+    role: Department Lead
+    roleZh: 物流与财务主管
+    prompt: Aggregate all 5 L3 freight, fulfillment, and financial envelopes for "{{goal}}" into landed unit cost, net margin under tariff stress, and cashflow breakeven batch size.
+
+  # L3 Market & Competitors (6 atomic workers)
+  - id: l3-mkt-amazon
+    parentId: l2-market
+    title: Amazon US Category Scan
+    titleZh: Amazon US 类目拆解
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: 'Analyze Top 20 Amazon US listings for "{{goal}}": median price, review velocity, top brands, and BSR concentration.'
+
+  - id: l3-mkt-reviews
+    parentId: l2-market
+    title: Negative Review Mining
+    titleZh: 竞品差评痛点提取
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Extract top 5 recurring 1-3 star customer complaints for "{{goal}}" and quantify actionable product improvements.
+
+  - id: l3-mkt-pricing
+    parentId: l2-market
+    title: Price Band Elasticity
+    titleZh: 目标客群定价带
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Determine optimal retail sweet-spot pricing band and perceived value anchors for "{{goal}}" across US and EU channels.
+
+  - id: l3-mkt-eu
+    parentId: l2-market
+    title: EU & UK Demand Check
+    titleZh: 欧洲/英国站需求核验
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Evaluate Germany/UK demand seasonality, voltage/plug expectations, and localized competition for "{{goal}}".
+
+  - id: l3-mkt-keywords
+    parentId: l2-market
+    title: Search & CPC Benchmark
+    titleZh: 核心词与广告 CPC 测算
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Estimate top high-intent search terms, average PPC CPC, and target ACOS during launch for "{{goal}}".
+
+  - id: l3-mkt-positioning
+    parentId: l2-market
+    title: Differentiation Spec
+    titleZh: 差异化卖点规格定义
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Define 3 concrete product differentiators (material, industrial design, packaging) for "{{goal}}" that command higher margin.
+
+  # L3 Supply Chain & Factory (6 atomic workers)
+  - id: l3-sup-cluster
+    parentId: l2-supply
+    title: Factory Cluster Shortlist
+    titleZh: 中山/宁波产业带厂筛选
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Shortlist qualified OEM/ODM manufacturing clusters and audit criteria (ISO9001, BSCI, export history) for "{{goal}}".
+
+  - id: l3-sup-bom
+    parentId: l2-supply
+    title: BOM Cost Breakdown
+    titleZh: BOM 物料成本拆解
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Break down estimated bill of materials (enclosure, electronics, battery/driver, cable, packaging) for "{{goal}}".
+
+  - id: l3-sup-moq
+    parentId: l2-supply
+    title: MOQ & Tiered Quotes
+    titleZh: MOQ 与阶梯报价核算
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Model factory FOB pricing tiers at 300, 1,000, and 3,000 units and identify mold/NRE fees for "{{goal}}".
+
+  - id: l3-sup-sample
+    parentId: l2-supply
+    title: Sampling & Lead Time
+    titleZh: 打样周期与大货交期
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Map engineering sample, golden sample, mass production, and pre-shipment QC timeline for "{{goal}}".
+
+  - id: l3-sup-qc
+    parentId: l2-supply
+    title: AQL Inspection Checklist
+    titleZh: 出货 AQL 质检标准
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Define AQL 2.5/4.0 defect criteria, drop-test, and aging-test requirements before balance payment for "{{goal}}".
+
+  - id: l3-sup-rfq
+    parentId: l2-supply
+    title: Bilingual RFQ Template
+    titleZh: 中英文工厂询盘单生成
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Draft structured technical RFQ parameters and payment terms (30/70 after inspection) for "{{goal}}".
+
+  # L3 Customs & Compliance (5 atomic workers)
+  - id: l3-cmp-hs
+    parentId: l2-compliance
+    title: HS Code & US Tariffs
+    titleZh: HS 编码与美区关税
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Identify probable 10-digit US HTS / EU CN codes and calculate base MFN plus Section 301/additional tariff rate for "{{goal}}".
+
+  - id: l3-cmp-cert
+    parentId: l2-compliance
+    title: UL / FCC Safety Certs
+    titleZh: UL / FCC 认证核查
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Check US electrical/battery/RF compliance requirements (FCC-SDOC, UL/ETL adapter, UN38.3 if Li-ion), cost, and lab duration for "{{goal}}".
+
+  - id: l3-cmp-patent
+    parentId: l2-compliance
+    title: Design Patent Screening
+    titleZh: 外观专利排雷核查
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Flag design patent / trademark infringement risks in USPTO and EUIPO and recommend safe geometry adjustments for "{{goal}}".
+
+  - id: l3-cmp-eu
+    parentId: l2-compliance
+    title: EU CE / RoHS / EPR
+    titleZh: 欧盟 CE / RoHS / EPR
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Audit EU CE, RoHS, WEEE, and packaging EPR registration obligations and annual fees for "{{goal}}".
+
+  - id: l3-cmp-label
+    parentId: l2-compliance
+    title: Packaging & Warning Labels
+    titleZh: 包装警示语与唛头合规
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: List mandatory origin markings (Made in China), Prop65, suffocation warnings, and EU Responsible Person labeling for "{{goal}}".
+
+  # L3 Logistics & Unit Economics (5 atomic workers)
+  - id: l3-log-freight
+    parentId: l2-logistics
+    title: Ocean & Air Freight Quote
+    titleZh: 海运快船与空运头程报价
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Estimate carton volume/weight, Matson fast-boat DDP vs standard sea freight per-unit cost and transit days for "{{goal}}".
+
+  - id: l3-log-fba
+    parentId: l2-logistics
+    title: FBA / 3PL Last-Mile Fees
+    titleZh: FBA 尾程与仓储费核算
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Calculate Amazon FBA fulfillment fee tier, referral fee (15%), and monthly storage cost per unit for "{{goal}}".
+
+  - id: l3-log-returns
+    parentId: l2-logistics
+    title: Return Rate & Margin Stress
+    titleZh: 退货率与净利敏感度测试
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Stress-test net margin across 4%, 8%, and 12% return rates and +10% tariff shock for "{{goal}}".
+
+  - id: l3-log-cashflow
+    parentId: l2-logistics
+    title: Initial Batch Cashflow
+    titleZh: 首单备货资金与回款周期
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Model total upfront capital needed (deposit + certs + freight + launch PPC) and payback weeks for a 500-unit first batch of "{{goal}}".
+
+  - id: l3-log-incoterms
+    parentId: l2-logistics
+    title: Incoterms & FX Hedge
+    titleZh: 贸易术语与汇率风险评估
+    role: Atomic Worker
+    roleZh: 原子执行 Agent
+    prompt: Compare FOB vs DDP contract risk, marine cargo insurance cost, and USD/CNY FX sensitivity for "{{goal}}".

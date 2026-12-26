@@ -1,0 +1,373 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import type {
+  NodeExecutionState,
+  RunEvent,
+  RunRecord,
+  RunSnapshot,
+  RunStatus,
+} from "../core/schema.js";
+
+interface SqliteStatement {
+  run(...params: unknown[]): { lastInsertRowid?: number | bigint; changes?: number };
+  get(...params: unknown[]): Record<string, unknown> | undefined;
+  all(...params: unknown[]): Array<Record<string, unknown>>;
+}
+
+interface SqliteDatabase {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteStatement;
+  close(): void;
+}
+
+export interface PyraStore {
+  readonly backend: "sqlite" | "json";
+  readonly dbPath: string;
+  saveRun(run: RunRecord, nodes: NodeExecutionState[]): void;
+  updateRunStatus(runId: string, status: RunStatus, completedAt?: string | null): void;
+  upsertNode(node: NodeExecutionState): void;
+  appendEvent(event: Omit<RunEvent, "id">): RunEvent;
+  listRuns(): RunRecord[];
+  getRunSnapshot(runId: string): RunSnapshot | null;
+  close(): void;
+}
+
+function computeTotals(nodes: NodeExecutionState[]): RunSnapshot["totals"] {
+  let approved = 0;
+  let running = 0;
+  let awaitingGate = 0;
+  let failed = 0;
+  let pending = 0;
+  let totalTokens = 0;
+  let totalCostUsd = 0;
+
+  for (const n of nodes) {
+    if (n.status === "approved") approved++;
+    else if (n.status === "running") running++;
+    else if (n.status === "awaiting_gate") awaitingGate++;
+    else if (n.status === "failed") failed++;
+    else pending++;
+
+    if (n.usage) {
+      totalTokens += n.usage.totalTokens;
+      totalCostUsd += n.usage.costUsd;
+    }
+  }
+
+  return {
+    totalNodes: nodes.length,
+    approved,
+    running,
+    awaitingGate,
+    failed,
+    pending,
+    totalTokens,
+    totalCostUsd: Number(totalCostUsd.toFixed(6)),
+    lateralMessages: 0,
+  };
+}
+
+class SqlitePyraStore implements PyraStore {
+  readonly backend = "sqlite" as const;
+  readonly dbPath: string;
+  private db: SqliteDatabase;
+
+  constructor(dbPath: string, DatabaseSyncCtor: new (filename: string) => SqliteDatabase) {
+    this.dbPath = dbPath;
+    if (dbPath !== ":memory:") {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSyncCtor(dbPath);
+    if (dbPath !== ":memory:") {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA synchronous = NORMAL;");
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY,
+        blueprint_id TEXT NOT NULL,
+        blueprint_name TEXT NOT NULL,
+        blueprint_name_zh TEXT,
+        goal TEXT NOT NULL,
+        driver TEXT NOT NULL,
+        model TEXT NOT NULL,
+        max_concurrency INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT,
+        blueprint_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS node_states (
+        run_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        parent_id TEXT,
+        tier INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL,
+        started_at TEXT,
+        finished_at TEXT,
+        envelope_json TEXT,
+        usage_json TEXT,
+        error TEXT,
+        operator_feedback TEXT,
+        gate_note TEXT,
+        PRIMARY KEY (run_id, node_id)
+      );
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        node_id TEXT,
+        type TEXT NOT NULL,
+        message TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        payload_json TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
+    `);
+  }
+
+  saveRun(run: RunRecord, nodes: NodeExecutionState[]): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO runs
+        (id, blueprint_id, blueprint_name, blueprint_name_zh, goal, driver, model, max_concurrency, status, created_at, updated_at, completed_at, blueprint_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        run.id,
+        run.blueprintId,
+        run.blueprintName,
+        run.blueprintNameZh ?? null,
+        run.goal,
+        run.driver,
+        run.model,
+        run.maxConcurrency,
+        run.status,
+        run.createdAt,
+        run.updatedAt,
+        run.completedAt,
+        JSON.stringify(run.blueprint)
+      );
+    for (const node of nodes) {
+      this.upsertNode(node);
+    }
+  }
+
+  updateRunStatus(runId: string, status: RunStatus, completedAt: string | null = null): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`UPDATE runs SET status = ?, updated_at = ?, completed_at = COALESCE(?, completed_at) WHERE id = ?`)
+      .run(status, now, completedAt, runId);
+  }
+
+  upsertNode(node: NodeExecutionState): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO node_states
+        (run_id, node_id, parent_id, tier, status, attempts, started_at, finished_at, envelope_json, usage_json, error, operator_feedback, gate_note)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        node.runId,
+        node.nodeId,
+        node.parentId,
+        node.tier,
+        node.status,
+        node.attempts,
+        node.startedAt,
+        node.finishedAt,
+        node.envelope ? JSON.stringify(node.envelope) : null,
+        node.usage ? JSON.stringify(node.usage) : null,
+        node.error,
+        node.operatorFeedback,
+        node.gateNote
+      );
+  }
+
+  appendEvent(event: Omit<RunEvent, "id">): RunEvent {
+    const res = this.db
+      .prepare(
+        `INSERT INTO events (run_id, node_id, type, message, timestamp, payload_json)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        event.runId,
+        event.nodeId,
+        event.type,
+        event.message,
+        event.timestamp,
+        event.payload ? JSON.stringify(event.payload) : null
+      );
+    return {
+      ...event,
+      id: Number(res.lastInsertRowid ?? 0),
+    };
+  }
+
+  listRuns(): RunRecord[] {
+    const rows = this.db.prepare(`SELECT * FROM runs ORDER BY created_at DESC LIMIT 50`).all();
+    return rows.map((row) => this.mapRunRow(row));
+  }
+
+  getRunSnapshot(runId: string): RunSnapshot | null {
+    const row = this.db.prepare(`SELECT * FROM runs WHERE id = ?`).get(runId);
+    if (!row) return null;
+    const run = this.mapRunRow(row);
+    const nodeRows = this.db
+      .prepare(`SELECT * FROM node_states WHERE run_id = ? ORDER BY tier ASC, node_id ASC`)
+      .all(runId);
+    const nodes: NodeExecutionState[] = nodeRows.map((r) => ({
+      runId: String(r.run_id),
+      nodeId: String(r.node_id),
+      parentId: r.parent_id === null ? null : String(r.parent_id),
+      tier: Number(r.tier),
+      status: String(r.status) as NodeExecutionState["status"],
+      attempts: Number(r.attempts),
+      startedAt: r.started_at ? String(r.started_at) : null,
+      finishedAt: r.finished_at ? String(r.finished_at) : null,
+      envelope: r.envelope_json ? JSON.parse(String(r.envelope_json)) : null,
+      usage: r.usage_json ? JSON.parse(String(r.usage_json)) : null,
+      error: r.error ? String(r.error) : null,
+      operatorFeedback: r.operator_feedback ? String(r.operator_feedback) : null,
+      gateNote: r.gate_note ? String(r.gate_note) : null,
+    }));
+
+    const eventRows = this.db
+      .prepare(`SELECT * FROM events WHERE run_id = ? ORDER BY id ASC LIMIT 500`)
+      .all(runId);
+    const events: RunEvent[] = eventRows.map((e) => ({
+      id: Number(e.id),
+      runId: String(e.run_id),
+      nodeId: e.node_id ? String(e.node_id) : null,
+      type: String(e.type) as RunEvent["type"],
+      message: String(e.message),
+      timestamp: String(e.timestamp),
+      payload: e.payload_json ? JSON.parse(String(e.payload_json)) : undefined,
+    }));
+
+    return {
+      run,
+      nodes,
+      events,
+      totals: computeTotals(nodes),
+    };
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private mapRunRow(row: Record<string, unknown>): RunRecord {
+    return {
+      id: String(row.id),
+      blueprintId: String(row.blueprint_id),
+      blueprintName: String(row.blueprint_name),
+      blueprintNameZh: row.blueprint_name_zh ? String(row.blueprint_name_zh) : undefined,
+      goal: String(row.goal),
+      driver: String(row.driver) as RunRecord["driver"],
+      model: String(row.model),
+      maxConcurrency: Number(row.max_concurrency),
+      status: String(row.status) as RunStatus,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      completedAt: row.completed_at ? String(row.completed_at) : null,
+      blueprint: JSON.parse(String(row.blueprint_json)),
+    };
+  }
+}
+
+interface JsonStoreData {
+  runs: Record<string, RunRecord>;
+  nodes: Record<string, Record<string, NodeExecutionState>>;
+  events: Record<string, RunEvent[]>;
+  nextEventId: number;
+}
+
+class JsonFilePyraStore implements PyraStore {
+  readonly backend = "json" as const;
+  readonly dbPath: string;
+  private data: JsonStoreData;
+
+  constructor(dbPath: string) {
+    this.dbPath = dbPath;
+    if (dbPath !== ":memory:" && fs.existsSync(dbPath)) {
+      this.data = JSON.parse(fs.readFileSync(dbPath, "utf8")) as JsonStoreData;
+    } else {
+      this.data = { runs: {}, nodes: {}, events: {}, nextEventId: 1 };
+    }
+  }
+
+  private flush(): void {
+    if (this.dbPath === ":memory:") return;
+    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    fs.writeFileSync(this.dbPath, JSON.stringify(this.data, null, 2), "utf8");
+  }
+
+  saveRun(run: RunRecord, nodes: NodeExecutionState[]): void {
+    this.data.runs[run.id] = run;
+    this.data.nodes[run.id] = {};
+    for (const n of nodes) {
+      this.data.nodes[run.id]![n.nodeId] = n;
+    }
+    this.data.events[run.id] = this.data.events[run.id] ?? [];
+    this.flush();
+  }
+
+  updateRunStatus(runId: string, status: RunStatus, completedAt: string | null = null): void {
+    const run = this.data.runs[runId];
+    if (!run) return;
+    run.status = status;
+    run.updatedAt = new Date().toISOString();
+    if (completedAt) run.completedAt = completedAt;
+    this.flush();
+  }
+
+  upsertNode(node: NodeExecutionState): void {
+    this.data.nodes[node.runId] = this.data.nodes[node.runId] ?? {};
+    this.data.nodes[node.runId]![node.nodeId] = node;
+    this.flush();
+  }
+
+  appendEvent(event: Omit<RunEvent, "id">): RunEvent {
+    const full: RunEvent = { ...event, id: this.data.nextEventId++ };
+    this.data.events[event.runId] = this.data.events[event.runId] ?? [];
+    this.data.events[event.runId]!.push(full);
+    this.flush();
+    return full;
+  }
+
+  listRuns(): RunRecord[] {
+    return Object.values(this.data.runs).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  getRunSnapshot(runId: string): RunSnapshot | null {
+    const run = this.data.runs[runId];
+    if (!run) return null;
+    const nodes = Object.values(this.data.nodes[runId] ?? {}).sort(
+      (a, b) => a.tier - b.tier || a.nodeId.localeCompare(b.nodeId)
+    );
+    const events = this.data.events[runId] ?? [];
+    return { run, nodes, events, totals: computeTotals(nodes) };
+  }
+
+  close(): void {
+    this.flush();
+  }
+}
+
+export function createStore(dbPath?: string): PyraStore {
+  const target = dbPath ?? process.env.PYRADESK_DB ?? path.resolve(process.cwd(), ".pyradesk", "pyradesk.db");
+  try {
+    const req = createRequire(import.meta.url);
+    const sqlite = req("node:sqlite") as { DatabaseSync?: new (filename: string) => SqliteDatabase };
+    if (sqlite?.DatabaseSync) {
+      return new SqlitePyraStore(target, sqlite.DatabaseSync);
+    }
+  } catch {
+    // Graceful fallback on Node < 22.5 without node:sqlite
+  }
+  const jsonPath = target === ":memory:" ? ":memory:" : target.replace(/\.db$/i, ".json");
+  return new JsonFilePyraStore(jsonPath);
+}

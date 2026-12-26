@@ -40,6 +40,7 @@ interface ActiveRunRuntime {
   driver: AgentDriver;
   paused: boolean;
   autoApproveGates: boolean;
+  leaseTimer: NodeJS.Timeout | null;
   /** Currently authoritative attempt per nodeId (only this attempt may write to store) */
   activeAttempts: Map<string, ActiveAttempt>;
   /** All unsettled driver.execute() calls (gates maxConcurrency even if driver ignores AbortSignal) */
@@ -48,6 +49,32 @@ interface ActiveRunRuntime {
     resolve: (snapshot: RunSnapshot) => void;
     reject: (err: Error) => void;
   }>;
+}
+
+// Tracks live in-process scheduler owners so same-PID simulated crashes (store.close())
+// are distinguishable from two live scheduler instances sharing the same SQLite DB.
+const liveLocalOwners = new Map<string, () => boolean>();
+
+function isProcessPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function checkLeaseOwnerLive(existingOwnerId: string, existingOwnerPid: number | null): boolean {
+  if (existingOwnerPid !== null && existingOwnerPid !== process.pid) {
+    return isProcessPidAlive(existingOwnerPid);
+  }
+  const localProbe = liveLocalOwners.get(existingOwnerId);
+  if (localProbe) {
+    return localProbe();
+  }
+  // Same PID but not registered (e.g. leftover from earlier exited worker thread) -> treat as dead
+  return existingOwnerPid === null;
 }
 
 function validateConcurrency(value: number | undefined): number {
@@ -76,34 +103,57 @@ export class PyramidScheduler extends EventEmitter {
   private readonly store: PyraStore;
   private readonly runtimes = new Map<string, ActiveRunRuntime>();
   private closed = false;
+  readonly ownerId: string;
+  private readonly leaseTtlMs: number;
 
-  constructor(store: PyraStore) {
+  constructor(store: PyraStore, opts?: { leaseTtlMs?: number }) {
     super();
     this.store = store;
+    this.ownerId = `sched_${process.pid}_${crypto.randomBytes(4).toString("hex")}`;
+    this.leaseTtlMs = Math.max(2000, opts?.leaseTtlMs ?? 15_000);
+    liveLocalOwners.set(this.ownerId, () => !this.closed && this.store.isOpen());
   }
 
   shutdown(): void {
     this.closed = true;
+    liveLocalOwners.delete(this.ownerId);
     for (const runtime of this.runtimes.values()) {
       runtime.paused = true;
+      this.stopLeaseHeartbeat(runtime);
       for (const att of runtime.activeAttempts.values()) {
         att.ac.abort();
       }
       runtime.activeAttempts.clear();
+      try {
+        if (this.store.isOpen()) {
+          this.store.releaseRunLease(runtime.runId, this.ownerId);
+        }
+      } catch {
+        // Ignore release errors during shutdown
+      }
     }
   }
 
   /**
    * Called on Watchtower server startup to automatically recover and resume runs
-   * that were left in `running` state by an earlier crash/restart.
+   * that were left in `running` state by an earlier crashed process.
+   * Runs whose lease is still held by a live owner are NEVER hijacked.
    */
   recoverInterruptedRuns(): string[] {
     const resumed: string[] = [];
     for (const run of this.store.listRuns()) {
-      if (run.status === "running") {
-        this.resumeRun(run.id);
-        resumed.push(run.id);
-      }
+      if (run.status !== "running") continue;
+      if (this.runtimes.has(run.id)) continue;
+      const acquired = this.store.tryAcquireRunLease(
+        run.id,
+        this.ownerId,
+        process.pid,
+        this.leaseTtlMs,
+        checkLeaseOwnerLive
+      );
+      if (!acquired) continue;
+      this.resumeRun(run.id);
+      resumed.push(run.id);
     }
     return resumed;
   }
@@ -127,6 +177,9 @@ export class PyramidScheduler extends EventEmitter {
       model: opts.model || driver.defaultModel,
       maxConcurrency,
       autoApproveGates,
+      ownerId: opts.autoStart !== false ? this.ownerId : null,
+      ownerPid: opts.autoStart !== false ? process.pid : null,
+      leaseExpiresAt: opts.autoStart !== false ? new Date(Date.now() + this.leaseTtlMs).toISOString() : null,
       status: "idle",
       createdAt: now,
       updatedAt: now,
@@ -167,6 +220,7 @@ export class PyramidScheduler extends EventEmitter {
       driver,
       paused: false,
       autoApproveGates,
+      leaseTimer: null,
       activeAttempts: new Map(),
       runningAttempts: new Set(),
       completionResolvers: [],
@@ -183,6 +237,7 @@ export class PyramidScheduler extends EventEmitter {
   startRun(runId: string): RunSnapshot {
     const runtime = this.ensureRuntime(runId);
     runtime.paused = false;
+    this.startLeaseHeartbeat(runtime);
     this.store.updateRunStatus(runId, "running");
     this.recordEvent(runId, null, "run_started", "Pyramid scheduler started");
     this.safeTick(runId);
@@ -192,7 +247,9 @@ export class PyramidScheduler extends EventEmitter {
   pauseRun(runId: string): RunSnapshot {
     const runtime = this.ensureRuntime(runId);
     runtime.paused = true;
+    this.stopLeaseHeartbeat(runtime);
     this.store.updateRunStatus(runId, "paused");
+    this.store.releaseRunLease(runId, this.ownerId);
     this.recordEvent(runId, null, "run_paused", "Scheduler paused (in-flight nodes will finish)");
     return this.store.getRunSnapshot(runId)!;
   }
@@ -200,6 +257,7 @@ export class PyramidScheduler extends EventEmitter {
   resumeRun(runId: string): RunSnapshot {
     const runtime = this.ensureRuntime(runId);
     runtime.paused = false;
+    this.startLeaseHeartbeat(runtime);
     this.store.updateRunStatus(runId, "running");
     this.recordEvent(runId, null, "run_resumed", "Scheduler resumed");
     this.safeTick(runId);
@@ -231,6 +289,7 @@ export class PyramidScheduler extends EventEmitter {
 
     const runtime = this.ensureRuntime(runId);
     if (!runtime.paused) {
+      this.startLeaseHeartbeat(runtime);
       this.store.updateRunStatus(runId, "running");
       this.safeTick(runId);
     }
@@ -381,10 +440,27 @@ export class PyramidScheduler extends EventEmitter {
 
   private ensureRuntime(runId: string): ActiveRunRuntime {
     const existing = this.runtimes.get(runId);
-    if (existing) return existing;
+    if (existing) {
+      this.store.renewRunLease(runId, this.ownerId, this.leaseTtlMs);
+      return existing;
+    }
 
     const snap = this.store.getRunSnapshot(runId);
     if (!snap) throw new Error(`Run "${runId}" not found`);
+
+    const acquired = this.store.tryAcquireRunLease(
+      runId,
+      this.ownerId,
+      process.pid,
+      this.leaseTtlMs,
+      checkLeaseOwnerLive
+    );
+    if (!acquired) {
+      throw new Error(
+        `Run "${runId}" is actively leased by another live process (${snap.run.ownerId ?? "unknown"})`
+      );
+    }
+
     const topology = validatePyramidTopology(snap.run.blueprint);
     const driver = createDriver(snap.run.driver, { model: snap.run.model });
 
@@ -415,12 +491,37 @@ export class PyramidScheduler extends EventEmitter {
       driver,
       paused: snap.run.status === "paused",
       autoApproveGates: Boolean(snap.run.autoApproveGates),
+      leaseTimer: null,
       activeAttempts: new Map(),
       runningAttempts: new Set(),
       completionResolvers: [],
     };
     this.runtimes.set(runId, runtime);
     return runtime;
+  }
+
+  private startLeaseHeartbeat(runtime: ActiveRunRuntime): void {
+    if (runtime.leaseTimer) return;
+    const intervalMs = Math.max(500, Math.floor(this.leaseTtlMs / 3));
+    runtime.leaseTimer = setInterval(() => {
+      if (this.closed || !this.store.isOpen()) {
+        this.stopLeaseHeartbeat(runtime);
+        return;
+      }
+      try {
+        this.store.renewRunLease(runtime.runId, this.ownerId, this.leaseTtlMs);
+      } catch {
+        this.stopLeaseHeartbeat(runtime);
+      }
+    }, intervalMs);
+    runtime.leaseTimer.unref();
+  }
+
+  private stopLeaseHeartbeat(runtime: ActiveRunRuntime): void {
+    if (runtime.leaseTimer) {
+      clearInterval(runtime.leaseTimer);
+      runtime.leaseTimer = null;
+    }
   }
 
   private safeTick(runId: string): void {
@@ -470,16 +571,22 @@ export class PyramidScheduler extends EventEmitter {
       const rootState = latest.nodes.find((n) => n.nodeId === runtime.topology.rootId);
       if (rootState?.status === "approved") {
         const completedAt = new Date().toISOString();
+        this.stopLeaseHeartbeat(runtime);
         this.store.updateRunStatus(runId, "completed", completedAt);
+        this.store.releaseRunLease(runId, this.ownerId);
         this.recordEvent(runId, rootState.nodeId, "run_completed", "Apex deliverable finalized; pyramid run completed");
         const finalSnap = this.store.getRunSnapshot(runId);
         if (finalSnap) this.resolveWaiters(runtime, finalSnap);
       } else if (latest.totals.awaitingGate > 0 && ready.length === 0) {
+        this.stopLeaseHeartbeat(runtime);
         this.store.updateRunStatus(runId, "awaiting_gate");
+        this.store.releaseRunLease(runId, this.ownerId);
         const gateSnap = this.store.getRunSnapshot(runId);
         if (gateSnap) this.resolveWaiters(runtime, gateSnap);
       } else if (latest.totals.failed > 0 && ready.length === 0) {
+        this.stopLeaseHeartbeat(runtime);
         this.store.updateRunStatus(runId, "failed");
+        this.store.releaseRunLease(runId, this.ownerId);
         this.recordEvent(runId, null, "run_failed", `Run halted with ${latest.totals.failed} failed node(s)`);
         const failedSnap = this.store.getRunSnapshot(runId);
         if (failedSnap) this.resolveWaiters(runtime, failedSnap);

@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import path from "node:path";
@@ -8,6 +9,7 @@ import { PyramidScheduler } from "../src/core/scheduler.js";
 import { startWatchtowerServer } from "../src/server/http.js";
 import { MockDriver } from "../src/drivers/mock.js";
 import { getBlueprintByIdOrPath } from "../src/core/blueprints.js";
+import { PYRADESK_VERSION } from "../src/version.js";
 
 function runCli(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
@@ -104,6 +106,59 @@ describe("HTTP Security Boundary (P0-1) & API Lifecycle", () => {
     } finally {
       await wt.close();
       store.close();
+    }
+  });
+
+  it("N2 & Version Sync: supports explicit PYRADESK_ALLOWED_ORIGINS for Vite changeOrigin proxy and keeps versions in sync", async () => {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), "package.json"), "utf8")) as {
+      version: string;
+    };
+    assert.equal(PYRADESK_VERSION, pkg.version);
+
+    const viteCfg = fs.readFileSync(path.resolve(process.cwd(), "ui/vite.config.ts"), "utf8");
+    assert.ok(viteCfg.includes("changeOrigin: true"), "ui/vite.config.ts proxy must enable changeOrigin: true");
+
+    // Without PYRADESK_ALLOWED_ORIGINS, Vite dev origin http://localhost:5173 is rejected by default
+    const stDefault = createStore(":memory:");
+    const sDefault = new PyramidScheduler(stDefault);
+    const wtDefault = await startWatchtowerServer({ store: stDefault, scheduler: sDefault, port: 0 });
+    try {
+      const blocked = await fetch(`${wtDefault.url}/api/runs`, {
+        method: "POST",
+        headers: { Origin: "http://localhost:5173", "Content-Type": "application/json" },
+        body: JSON.stringify({ autoStart: false }),
+      });
+      assert.equal(blocked.status, 403);
+    } finally {
+      await wtDefault.close();
+      stDefault.close();
+    }
+
+    // With explicit PYRADESK_ALLOWED_ORIGINS + changeOrigin Host, GET (200) and POST (201) succeed
+    const prevEnv = process.env.PYRADESK_ALLOWED_ORIGINS;
+    process.env.PYRADESK_ALLOWED_ORIGINS = "http://localhost:5173";
+    const stDev = createStore(":memory:");
+    const sDev = new PyramidScheduler(stDev);
+    const wtDev = await startWatchtowerServer({ store: stDev, scheduler: sDev, port: 0 });
+    try {
+      const healthRes = await fetch(`${wtDev.url}/api/health`, {
+        headers: { Origin: "http://localhost:5173" },
+      });
+      assert.equal(healthRes.status, 200);
+      const health = (await healthRes.json()) as { version: string };
+      assert.equal(health.version, PYRADESK_VERSION);
+
+      const postRes = await fetch(`${wtDev.url}/api/runs`, {
+        method: "POST",
+        headers: { Origin: "http://localhost:5173", "Content-Type": "application/json" },
+        body: JSON.stringify({ autoStart: false }),
+      });
+      assert.equal(postRes.status, 201);
+    } finally {
+      if (prevEnv === undefined) delete process.env.PYRADESK_ALLOWED_ORIGINS;
+      else process.env.PYRADESK_ALLOWED_ORIGINS = prevEnv;
+      await wtDev.close();
+      stDev.close();
     }
   });
 
@@ -230,6 +285,7 @@ describe("CLI Exit Codes & Timeout (P1-9) + MCP Stdio Server", () => {
 
     const initResp = JSON.parse(lines[0]!);
     assert.equal(initResp.result.serverInfo.name, "pyradesk");
+    assert.equal(initResp.result.serverInfo.version, PYRADESK_VERSION);
 
     const toolsResp = JSON.parse(lines[1]!);
     assert.equal(toolsResp.result.tools.length, 5);

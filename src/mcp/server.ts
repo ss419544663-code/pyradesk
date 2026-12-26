@@ -3,6 +3,7 @@ import { getBlueprintByIdOrPath, loadBuiltInBlueprints } from "../core/blueprint
 import { PyramidScheduler, renderRunMarkdownReport } from "../core/scheduler.js";
 import type { PyraStore } from "../storage/store.js";
 import type { DriverName } from "../core/schema.js";
+import { PYRADESK_VERSION } from "../version.js";
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -105,7 +106,7 @@ export function startMcpStdioServer(store: PyraStore, scheduler: PyramidSchedule
           result: {
             protocolVersion: "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "pyradesk", version: "0.1.0" },
+            serverInfo: { name: "pyradesk", version: PYRADESK_VERSION },
           },
         });
         return;

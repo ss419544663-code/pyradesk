@@ -12,6 +12,7 @@ import {
 } from "../core/blueprints.js";
 import { PyramidScheduler, renderRunMarkdownReport } from "../core/scheduler.js";
 import type { PyraStore } from "../storage/store.js";
+import { PYRADESK_VERSION } from "../version.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -151,10 +152,16 @@ export async function startWatchtowerServer(opts: {
       if (port === 80) allowedHosts.add(host);
     }
 
+    const envOrigins = (process.env.PYRADESK_ALLOWED_ORIGINS ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
     allowedOrigins = new Set<string>([
       `http://127.0.0.1:${port}`,
       `http://localhost:${port}`,
       `http://[::1]:${port}`,
+      ...envOrigins,
       ...(opts.allowedOrigins ?? []),
     ]);
     if (!loopbackOnly && host !== "0.0.0.0" && host !== "::") {
@@ -254,7 +261,7 @@ export async function startWatchtowerServer(opts: {
         sendJson(res, 200, {
           ok: true,
           service: "pyradesk",
-          version: "0.1.0",
+          version: PYRADESK_VERSION,
           storage: opts.store.backend,
           lateralCrosstalkAllowed: false,
         });

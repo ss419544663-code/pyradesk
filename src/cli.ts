@@ -5,6 +5,7 @@ import { createStore } from "./storage/store.js";
 import { startWatchtowerServer } from "./server/http.js";
 import { startMcpStdioServer } from "./mcp/server.js";
 import type { DriverName } from "./core/schema.js";
+import { PYRADESK_VERSION } from "./version.js";
 
 function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
@@ -46,12 +47,12 @@ function parseOptionalTimeoutMs(raw: string | boolean | undefined): number | und
 }
 
 function printHelp(): void {
-  console.log(`PyraDesk v0.1.0 — Strict Single-Upward Pyramid Multi-Agent Orchestrator
+  console.log(`PyraDesk v${PYRADESK_VERSION} — Strict Single-Upward Pyramid Multi-Agent Orchestrator
 
 Usage:
-  pyradesk demo [--port 3847] [--host 127.0.0.1]
+  pyradesk demo [--port 3847] [--host 127.0.0.1] [--allow-origin url]
                                         Start Watchtower UI & auto-launch the 28-node Foreign Trade demo
-  pyradesk up [--port 3847] [--host 127.0.0.1] [--db path] [--token secret]
+  pyradesk up [--port 3847] [--host 127.0.0.1] [--db path] [--token secret] [--allow-origin url]
                                         Start Watchtower UI + REST/SSE server (auto-resumes interrupted runs)
   pyradesk run <blueprint> [options]    Run a pyramid blueprint headlessly and print the Apex report
     --goal "<text>"                     Custom goal injected into all pyramid nodes
@@ -148,8 +149,15 @@ async function main(): Promise<void> {
     const port = parseIntFlag(flags.port, "port", 3847, 0, 65535);
     const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
     const authToken = typeof flags.token === "string" ? flags.token : undefined;
+    const allowedOrigins =
+      typeof flags["allow-origin"] === "string"
+        ? flags["allow-origin"]
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
 
-    const wt = await startWatchtowerServer({ store, scheduler, host, port, authToken });
+    const wt = await startWatchtowerServer({ store, scheduler, host, port, authToken, allowedOrigins });
 
     // Automatically recover and resume any runs left in `running` state before a previous crash
     const recovered = scheduler.recoverInterruptedRuns();

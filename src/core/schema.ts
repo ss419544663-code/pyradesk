@@ -127,6 +127,9 @@ export interface RunRecord {
   model: string;
   maxConcurrency: number;
   autoApproveGates: boolean;
+  ownerId?: string | null;
+  ownerPid?: number | null;
+  leaseExpiresAt?: string | null;
   status: RunStatus;
   createdAt: string;
   updatedAt: string;

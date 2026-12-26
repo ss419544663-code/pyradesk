@@ -380,6 +380,79 @@ describe("Single-Upward Scheduler Invariants & Regression Tests (P0-2, P0-3, P1-
     }
   });
 
+  it("N1: second scheduler on same SQLite DB refuses to hijack a live leased run (no duplicate node launches)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pyradesk-lease-"));
+    const dbPath = path.join(tmpDir, "shared.db");
+    const bp = buildCustomPyramidBlueprint({
+      name: "Lease Guard",
+      goal: "Prevent dual-process hijack",
+      branches: [{ name: "A", tasks: ["a1", "a2"] }],
+    });
+
+    const stA = createStore(dbPath);
+    const sA = new PyramidScheduler(stA);
+    const stB = createStore(dbPath);
+    const sB = new PyramidScheduler(stB);
+
+    const calls: Record<string, number> = {};
+    const liveDriver: AgentDriver = {
+      name: "mock",
+      defaultModel: "slow-live",
+      async execute(input: DriverInput): Promise<DriverOutput> {
+        calls[input.node.id] = (calls[input.node.id] ?? 0) + 1;
+        await sleep(300);
+        return {
+          envelope: {
+            headline: `Done ${input.node.id}`,
+            summary: "Completed by live owner A",
+            metrics: {},
+            data: {},
+            artifacts: [],
+            blockers: [],
+            confidence: 0.9,
+          },
+          usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10, costUsd: 0, durationMs: 300 },
+        };
+      },
+    };
+
+    try {
+      const created = sA.createRun({
+        blueprint: bp,
+        maxConcurrency: 2,
+        autoApproveGates: true,
+        driverOverride: liveDriver,
+      });
+
+      await sleep(80);
+      // B attempts automatic recovery while A is actively running -> MUST NOT hijack
+      const recovered = sB.recoverInterruptedRuns();
+      assert.deepEqual(recovered, [], "Live leased run must NOT be recovered by second scheduler");
+
+      // Direct resumeRun from B while A holds live lease -> MUST throw
+      assert.throws(() => sB.resumeRun(created.run.id), /actively leased/i);
+
+      const done = await sA.waitForRunEnd(created.run.id, 10_000);
+      assert.equal(done.run.status, "completed");
+
+      const startedIds = done.events.filter((e) => e.type === "node_started").map((e) => e.nodeId);
+      const uniqueStarted = new Set(startedIds);
+      assert.equal(
+        startedIds.length,
+        uniqueStarted.size,
+        `Every node must start exactly once; saw node_started=${JSON.stringify(startedIds)}`
+      );
+      assert.equal(calls["l3-b1-t1"], 1);
+      assert.equal(calls["l3-b1-t2"], 1);
+    } finally {
+      sA.shutdown();
+      sB.shutdown();
+      stA.close();
+      stB.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("P1-8 & P1-4: returns latest 500 events in chronological order for both SQLite and atomic JSON stores", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pyradesk-events-"));
     const bp = buildCustomPyramidBlueprint({

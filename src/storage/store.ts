@@ -27,13 +27,38 @@ interface SqliteDatabase {
 export interface PyraStore {
   readonly backend: "sqlite" | "json";
   readonly dbPath: string;
+  isOpen(): boolean;
   saveRun(run: RunRecord, nodes: NodeExecutionState[]): void;
   updateRunStatus(runId: string, status: RunStatus, completedAt?: string | null): void;
+  tryAcquireRunLease(
+    runId: string,
+    ownerId: string,
+    ownerPid: number,
+    ttlMs: number,
+    isLiveOwner?: (existingOwnerId: string, existingOwnerPid: number | null) => boolean
+  ): boolean;
+  renewRunLease(runId: string, ownerId: string, ttlMs: number): boolean;
+  releaseRunLease(runId: string, ownerId: string): void;
   upsertNode(node: NodeExecutionState): void;
   appendEvent(event: Omit<RunEvent, "id">): RunEvent;
   listRuns(): RunRecord[];
   getRunSnapshot(runId: string): RunSnapshot | null;
   close(): void;
+}
+
+function isOsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function defaultIsLiveOwner(_ownerId: string, ownerPid: number | null): boolean {
+  if (ownerPid === null) return true;
+  return isOsPidAlive(ownerPid);
 }
 
 function computeTotals(nodes: NodeExecutionState[]): RunSnapshot["totals"] {
@@ -81,6 +106,7 @@ class SqlitePyraStore implements PyraStore {
   readonly backend = "sqlite" as const;
   readonly dbPath: string;
   private db: SqliteDatabase;
+  private open = true;
 
   constructor(dbPath: string, DatabaseSyncCtor: new (filename: string) => SqliteDatabase) {
     this.dbPath = dbPath;
@@ -104,6 +130,9 @@ class SqlitePyraStore implements PyraStore {
         model TEXT NOT NULL,
         max_concurrency INTEGER NOT NULL,
         auto_approve_gates INTEGER NOT NULL DEFAULT 0,
+        owner_id TEXT,
+        owner_pid INTEGER,
+        lease_expires_at TEXT,
         status TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -138,20 +167,31 @@ class SqlitePyraStore implements PyraStore {
       CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
     `);
 
-    // Forward-compatible migration for DBs created before auto_approve_gates column existed
-    const cols = this.db.prepare("PRAGMA table_info(runs)").all();
-    const hasAutoApprove = cols.some((c) => String(c.name) === "auto_approve_gates");
-    if (!hasAutoApprove) {
+    const cols = new Set(this.db.prepare("PRAGMA table_info(runs)").all().map((c) => String(c.name)));
+    if (!cols.has("auto_approve_gates")) {
       this.db.exec("ALTER TABLE runs ADD COLUMN auto_approve_gates INTEGER NOT NULL DEFAULT 0;");
     }
+    if (!cols.has("owner_id")) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN owner_id TEXT;");
+    }
+    if (!cols.has("owner_pid")) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN owner_pid INTEGER;");
+    }
+    if (!cols.has("lease_expires_at")) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN lease_expires_at TEXT;");
+    }
+  }
+
+  isOpen(): boolean {
+    return this.open;
   }
 
   saveRun(run: RunRecord, nodes: NodeExecutionState[]): void {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO runs
-        (id, blueprint_id, blueprint_name, blueprint_name_zh, goal, driver, model, max_concurrency, auto_approve_gates, status, created_at, updated_at, completed_at, blueprint_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        (id, blueprint_id, blueprint_name, blueprint_name_zh, goal, driver, model, max_concurrency, auto_approve_gates, owner_id, owner_pid, lease_expires_at, status, created_at, updated_at, completed_at, blueprint_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         run.id,
@@ -163,6 +203,9 @@ class SqlitePyraStore implements PyraStore {
         run.model,
         run.maxConcurrency,
         run.autoApproveGates ? 1 : 0,
+        run.ownerId ?? null,
+        run.ownerPid ?? null,
+        run.leaseExpiresAt ?? null,
         run.status,
         run.createdAt,
         run.updatedAt,
@@ -179,6 +222,70 @@ class SqlitePyraStore implements PyraStore {
     this.db
       .prepare(`UPDATE runs SET status = ?, updated_at = ?, completed_at = COALESCE(?, completed_at) WHERE id = ?`)
       .run(status, now, completedAt, runId);
+  }
+
+  tryAcquireRunLease(
+    runId: string,
+    ownerId: string,
+    ownerPid: number,
+    ttlMs: number,
+    isLiveOwner: (existingOwnerId: string, existingOwnerPid: number | null) => boolean = defaultIsLiveOwner
+  ): boolean {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(nowMs + ttlMs).toISOString();
+
+    const row = this.db
+      .prepare(`SELECT owner_id, owner_pid, lease_expires_at FROM runs WHERE id = ?`)
+      .get(runId);
+    if (!row) return false;
+
+    const existingOwner = row.owner_id ? String(row.owner_id) : null;
+    const existingPid = row.owner_pid !== null && row.owner_pid !== undefined ? Number(row.owner_pid) : null;
+    const existingExp = row.lease_expires_at ? String(row.lease_expires_at) : null;
+
+    if (existingOwner && existingOwner !== ownerId && existingExp && existingExp > nowIso) {
+      // Unexpired lease held by another owner — check whether that owner is still live
+      if (isLiveOwner(existingOwner, existingPid)) {
+        return false;
+      }
+      // Confirmed dead owner (crashed PID or closed local handle) — atomically CAS-reclaim from that exact owner
+      const reclaimed = this.db
+        .prepare(
+          `UPDATE runs SET owner_id = ?, owner_pid = ?, lease_expires_at = ?, updated_at = ?
+           WHERE id = ? AND owner_id = ? AND lease_expires_at = ?`
+        )
+        .run(ownerId, ownerPid, expiresIso, nowIso, runId, existingOwner, existingExp);
+      return Number(reclaimed.changes ?? 0) === 1;
+    }
+
+    const res = this.db
+      .prepare(
+        `UPDATE runs SET owner_id = ?, owner_pid = ?, lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND (owner_id IS NULL OR owner_id = ? OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
+      )
+      .run(ownerId, ownerPid, expiresIso, nowIso, runId, ownerId, nowIso);
+    return Number(res.changes ?? 0) === 1;
+  }
+
+  renewRunLease(runId: string, ownerId: string, ttlMs: number): boolean {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(nowMs + ttlMs).toISOString();
+    const res = this.db
+      .prepare(`UPDATE runs SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND owner_id = ?`)
+      .run(expiresIso, nowIso, runId, ownerId);
+    return Number(res.changes ?? 0) === 1;
+  }
+
+  releaseRunLease(runId: string, ownerId: string): void {
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE runs SET owner_id = NULL, owner_pid = NULL, lease_expires_at = NULL, updated_at = ?
+         WHERE id = ? AND owner_id = ?`
+      )
+      .run(nowIso, runId, ownerId);
   }
 
   upsertNode(node: NodeExecutionState): void {
@@ -253,7 +360,6 @@ class SqlitePyraStore implements PyraStore {
       gateNote: r.gate_note ? String(r.gate_note) : null,
     }));
 
-    // Fetch latest MAX_SNAPSHOT_EVENTS in descending order, then reverse to chronological order
     const eventRows = this.db
       .prepare(`SELECT * FROM events WHERE run_id = ? ORDER BY id DESC LIMIT ?`)
       .all(runId, MAX_SNAPSHOT_EVENTS)
@@ -277,6 +383,7 @@ class SqlitePyraStore implements PyraStore {
   }
 
   close(): void {
+    this.open = false;
     this.db.close();
   }
 
@@ -291,6 +398,9 @@ class SqlitePyraStore implements PyraStore {
       model: String(row.model),
       maxConcurrency: Number(row.max_concurrency),
       autoApproveGates: Boolean(Number(row.auto_approve_gates ?? 0)),
+      ownerId: row.owner_id ? String(row.owner_id) : null,
+      ownerPid: row.owner_pid !== null && row.owner_pid !== undefined ? Number(row.owner_pid) : null,
+      leaseExpiresAt: row.lease_expires_at ? String(row.lease_expires_at) : null,
       status: String(row.status) as RunStatus,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
@@ -311,6 +421,7 @@ export class JsonFilePyraStore implements PyraStore {
   readonly backend = "json" as const;
   readonly dbPath: string;
   private data: JsonStoreData;
+  private open = true;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
@@ -318,6 +429,20 @@ export class JsonFilePyraStore implements PyraStore {
       this.data = JSON.parse(fs.readFileSync(dbPath, "utf8")) as JsonStoreData;
     } else {
       this.data = { runs: {}, nodes: {}, events: {}, nextEventId: 1 };
+    }
+  }
+
+  isOpen(): boolean {
+    return this.open;
+  }
+
+  private reloadFromDiskIfFile(): void {
+    if (this.dbPath !== ":memory:" && fs.existsSync(this.dbPath)) {
+      try {
+        this.data = JSON.parse(fs.readFileSync(this.dbPath, "utf8")) as JsonStoreData;
+      } catch {
+        // Keep in-memory state if transient read error
+      }
     }
   }
 
@@ -352,6 +477,55 @@ export class JsonFilePyraStore implements PyraStore {
     this.flush();
   }
 
+  tryAcquireRunLease(
+    runId: string,
+    ownerId: string,
+    ownerPid: number,
+    ttlMs: number,
+    isLiveOwner: (existingOwnerId: string, existingOwnerPid: number | null) => boolean = defaultIsLiveOwner
+  ): boolean {
+    this.reloadFromDiskIfFile();
+    const run = this.data.runs[runId];
+    if (!run) return false;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    if (
+      run.ownerId &&
+      run.ownerId !== ownerId &&
+      run.leaseExpiresAt &&
+      run.leaseExpiresAt > nowIso &&
+      isLiveOwner(run.ownerId, run.ownerPid ?? null)
+    ) {
+      return false;
+    }
+    run.ownerId = ownerId;
+    run.ownerPid = ownerPid;
+    run.leaseExpiresAt = new Date(nowMs + ttlMs).toISOString();
+    run.updatedAt = nowIso;
+    this.flush();
+    return true;
+  }
+
+  renewRunLease(runId: string, ownerId: string, ttlMs: number): boolean {
+    const run = this.data.runs[runId];
+    if (!run || run.ownerId !== ownerId) return false;
+    const nowMs = Date.now();
+    run.leaseExpiresAt = new Date(nowMs + ttlMs).toISOString();
+    run.updatedAt = new Date(nowMs).toISOString();
+    this.flush();
+    return true;
+  }
+
+  releaseRunLease(runId: string, ownerId: string): void {
+    const run = this.data.runs[runId];
+    if (!run || run.ownerId !== ownerId) return;
+    run.ownerId = null;
+    run.ownerPid = null;
+    run.leaseExpiresAt = null;
+    run.updatedAt = new Date().toISOString();
+    this.flush();
+  }
+
   upsertNode(node: NodeExecutionState): void {
     this.data.nodes[node.runId] = this.data.nodes[node.runId] ?? {};
     this.data.nodes[node.runId]![node.nodeId] = node;
@@ -370,12 +544,14 @@ export class JsonFilePyraStore implements PyraStore {
   }
 
   listRuns(): RunRecord[] {
+    this.reloadFromDiskIfFile();
     return Object.values(this.data.runs)
       .map((r) => ({ ...r, autoApproveGates: Boolean(r.autoApproveGates) }))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   getRunSnapshot(runId: string): RunSnapshot | null {
+    this.reloadFromDiskIfFile();
     const run = this.data.runs[runId];
     if (!run) return null;
     const nodes = Object.values(this.data.nodes[runId] ?? {}).sort(
@@ -391,6 +567,7 @@ export class JsonFilePyraStore implements PyraStore {
   }
 
   close(): void {
+    this.open = false;
     this.flush();
   }
 }

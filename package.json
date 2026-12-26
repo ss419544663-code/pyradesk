@@ -1,6 +1,6 @@
 {
   "name": "pyradesk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Strict single-upward pyramid multi-agent orchestrator and real-time watchtower console with zero lateral crosstalk.",
   "license": "MIT",
   "type": "module",
@@ -35,7 +35,7 @@
     "build:server": "tsc -p tsconfig.json",
     "build:ui": "vite build --config ui/vite.config.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p ui/tsconfig.json",
-    "dev:server": "tsx watch src/cli.ts up --port 3847",
+    "dev:server": "tsx watch src/cli.ts up --port 3847 --allow-origin http://localhost:5173",
     "dev:ui": "vite --config ui/vite.config.ts",
     "demo": "node dist/cli.js demo",
     "start": "node dist/cli.js up",

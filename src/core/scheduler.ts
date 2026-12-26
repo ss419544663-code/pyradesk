@@ -247,9 +247,13 @@ export class PyramidScheduler extends EventEmitter {
   pauseRun(runId: string): RunSnapshot {
     const runtime = this.ensureRuntime(runId);
     runtime.paused = true;
-    this.stopLeaseHeartbeat(runtime);
     this.store.updateRunStatus(runId, "paused");
-    this.store.releaseRunLease(runId, this.ownerId);
+    // L1: Only release lease & stop heartbeat once ALL in-flight attempts have drained;
+    // releasing early would allow another process to resume and double-execute active nodes.
+    if (runtime.runningAttempts.size === 0) {
+      this.stopLeaseHeartbeat(runtime);
+      this.store.releaseRunLease(runId, this.ownerId);
+    }
     this.recordEvent(runId, null, "run_paused", "Scheduler paused (in-flight nodes will finish)");
     return this.store.getRunSnapshot(runId)!;
   }
@@ -438,16 +442,39 @@ export class PyramidScheduler extends EventEmitter {
     };
   }
 
-  private ensureRuntime(runId: string): ActiveRunRuntime {
-    const existing = this.runtimes.get(runId);
-    if (existing) {
-      this.store.renewRunLease(runId, this.ownerId, this.leaseTtlMs);
-      return existing;
+  private evictRuntime(runId: string, reason: string, emitEvent = true): void {
+    const runtime = this.runtimes.get(runId);
+    if (!runtime) return;
+    runtime.paused = true;
+    this.stopLeaseHeartbeat(runtime);
+    for (const att of runtime.activeAttempts.values()) {
+      att.ac.abort();
+    }
+    runtime.activeAttempts.clear();
+    this.runtimes.delete(runId);
+
+    for (const waiter of runtime.completionResolvers.splice(0, runtime.completionResolvers.length)) {
+      waiter.reject(new Error(reason));
     }
 
-    const snap = this.store.getRunSnapshot(runId);
-    if (!snap) throw new Error(`Run "${runId}" not found`);
+    if (emitEvent && !this.closed && this.store.isOpen()) {
+      try {
+        this.recordEvent(runId, null, "run_lease_lost", reason, { ownerId: this.ownerId });
+      } catch {
+        // Ignore logging errors if store is unavailable
+      }
+    }
+  }
 
+  private ensureRuntime(runId: string): ActiveRunRuntime {
+    const existing = this.runtimes.get(runId);
+    const snap = this.store.getRunSnapshot(runId);
+    if (!snap) {
+      if (existing) this.evictRuntime(runId, `Run "${runId}" no longer exists`, false);
+      throw new Error(`Run "${runId}" not found`);
+    }
+
+    // L2: NEVER bypass lease verification for cached runtimes — always verify/re-acquire via store
     const acquired = this.store.tryAcquireRunLease(
       runId,
       this.ownerId,
@@ -456,9 +483,15 @@ export class PyramidScheduler extends EventEmitter {
       checkLeaseOwnerLive
     );
     if (!acquired) {
-      throw new Error(
-        `Run "${runId}" is actively leased by another live process (${snap.run.ownerId ?? "unknown"})`
-      );
+      const reason = `Run "${runId}" is actively leased by another live process (${snap.run.ownerId ?? "unknown"})`;
+      if (existing) {
+        this.evictRuntime(runId, reason, true);
+      }
+      throw new Error(reason);
+    }
+
+    if (existing) {
+      return existing;
     }
 
     const topology = validatePyramidTopology(snap.run.blueprint);
@@ -509,7 +542,10 @@ export class PyramidScheduler extends EventEmitter {
         return;
       }
       try {
-        this.store.renewRunLease(runtime.runId, this.ownerId, this.leaseTtlMs);
+        const renewed = this.store.renewRunLease(runtime.runId, this.ownerId, this.leaseTtlMs);
+        if (!renewed) {
+          this.evictRuntime(runtime.runId, `Lost lease on run "${runtime.runId}" during heartbeat renewal`, true);
+        }
       } catch {
         this.stopLeaseHeartbeat(runtime);
       }
@@ -639,6 +675,7 @@ export class PyramidScheduler extends EventEmitter {
   ): Promise<void> {
     const isCurrent = () => {
       if (this.closed) return false;
+      if (this.runtimes.get(run.id) !== runtime) return false;
       const active = runtime.activeAttempts.get(topoNode.id);
       return active !== undefined && active.attemptId === attemptId && active.ac === ac;
     };
@@ -711,8 +748,18 @@ export class PyramidScheduler extends EventEmitter {
         if (isCurrent()) {
           runtime.activeAttempts.delete(topoNode.id);
         }
-        if (!this.closed) {
-          this.safeTick(run.id);
+        // L1: Release lease once paused run finishes draining all in-flight attempts
+        if (!this.closed && this.runtimes.get(run.id) === runtime) {
+          if (runtime.paused && runtime.runningAttempts.size === 0) {
+            this.stopLeaseHeartbeat(runtime);
+            try {
+              this.store.releaseRunLease(run.id, this.ownerId);
+            } catch {
+              // Ignore if store closed
+            }
+          } else if (!runtime.paused) {
+            this.safeTick(run.id);
+          }
         }
       }
     } catch (fatal: unknown) {

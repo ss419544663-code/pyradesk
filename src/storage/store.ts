@@ -244,27 +244,42 @@ class SqlitePyraStore implements PyraStore {
     const existingPid = row.owner_pid !== null && row.owner_pid !== undefined ? Number(row.owner_pid) : null;
     const existingExp = row.lease_expires_at ? String(row.lease_expires_at) : null;
 
-    if (existingOwner && existingOwner !== ownerId && existingExp && existingExp > nowIso) {
-      // Unexpired lease held by another owner — check whether that owner is still live
-      if (isLiveOwner(existingOwner, existingPid)) {
+    if (existingOwner && existingOwner !== ownerId) {
+      // L3: If the previous owner has a recorded PID and that process/handle is STILL ALIVE,
+      // NEVER reclaim even if lease_expires_at passed (protects against laptop sleep / event-loop stalls).
+      if (existingPid !== null) {
+        if (isLiveOwner(existingOwner, existingPid)) {
+          return false;
+        }
+        // Confirmed dead PID / closed local handle -> CAS reclaim from exact existingOwner
+        const reclaimed = this.db
+          .prepare(
+            `UPDATE runs SET owner_id = ?, owner_pid = ?, lease_expires_at = ?, updated_at = ?
+             WHERE id = ? AND owner_id = ?`
+          )
+          .run(ownerId, ownerPid, expiresIso, nowIso, runId, existingOwner);
+        return Number(reclaimed.changes ?? 0) === 1;
+      }
+
+      // Legacy row without owner_pid: only reclaim once expired
+      if (existingExp && existingExp > nowIso) {
         return false;
       }
-      // Confirmed dead owner (crashed PID or closed local handle) — atomically CAS-reclaim from that exact owner
-      const reclaimed = this.db
+      const reclaimedLegacy = this.db
         .prepare(
           `UPDATE runs SET owner_id = ?, owner_pid = ?, lease_expires_at = ?, updated_at = ?
-           WHERE id = ? AND owner_id = ? AND lease_expires_at = ?`
+           WHERE id = ? AND owner_id = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`
         )
-        .run(ownerId, ownerPid, expiresIso, nowIso, runId, existingOwner, existingExp);
-      return Number(reclaimed.changes ?? 0) === 1;
+        .run(ownerId, ownerPid, expiresIso, nowIso, runId, existingOwner, nowIso);
+      return Number(reclaimedLegacy.changes ?? 0) === 1;
     }
 
     const res = this.db
       .prepare(
         `UPDATE runs SET owner_id = ?, owner_pid = ?, lease_expires_at = ?, updated_at = ?
-         WHERE id = ? AND (owner_id IS NULL OR owner_id = ? OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
+         WHERE id = ? AND (owner_id IS NULL OR owner_id = ?)`
       )
-      .run(ownerId, ownerPid, expiresIso, nowIso, runId, ownerId, nowIso);
+      .run(ownerId, ownerPid, expiresIso, nowIso, runId, ownerId);
     return Number(res.changes ?? 0) === 1;
   }
 
@@ -417,14 +432,78 @@ interface JsonStoreData {
   nextEventId: number;
 }
 
+const activeJsonLocks = new Set<string>();
+
+function acquireJsonLockFile(dbPath: string): string | null {
+  if (dbPath === ":memory:") return null;
+  const resolved = path.resolve(dbPath);
+  const lockPath = `${resolved}.lock`;
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+  const tryCreate = () => {
+    const fd = fs.openSync(lockPath, "wx");
+    try {
+      fs.writeFileSync(
+        fd,
+        JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+        "utf8"
+      );
+    } finally {
+      fs.closeSync(fd);
+    }
+    activeJsonLocks.add(lockPath);
+  };
+
+  try {
+    tryCreate();
+    return lockPath;
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+  }
+
+  // Lock file exists — check whether holder PID is still alive
+  let holderPid: number | null = null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: number };
+    if (typeof parsed.pid === "number") holderPid = parsed.pid;
+  } catch {
+    // Unparseable / torn lock file
+  }
+
+  if (holderPid === process.pid && activeJsonLocks.has(lockPath)) {
+    throw new Error(`JSON store "${dbPath}" is already exclusively locked by an active handle in PID ${process.pid}`);
+  }
+  if (holderPid !== null && holderPid !== process.pid && isOsPidAlive(holderPid)) {
+    throw new Error(`JSON store "${dbPath}" is exclusively locked by live process PID ${holderPid}`);
+  }
+
+  // Stale lock from dead process — unlink and retry atomic create once
+  try {
+    fs.unlinkSync(lockPath);
+  } catch {
+    // Another process may have removed or replaced it
+  }
+  try {
+    tryCreate();
+    return lockPath;
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      throw new Error(`JSON store "${dbPath}" is exclusively locked by another process`);
+    }
+    throw err;
+  }
+}
+
 export class JsonFilePyraStore implements PyraStore {
   readonly backend = "json" as const;
   readonly dbPath: string;
   private data: JsonStoreData;
   private open = true;
+  private readonly lockPath: string | null;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
+    this.lockPath = acquireJsonLockFile(dbPath);
     if (dbPath !== ":memory:" && fs.existsSync(dbPath)) {
       this.data = JSON.parse(fs.readFileSync(dbPath, "utf8")) as JsonStoreData;
     } else {
@@ -489,14 +568,13 @@ export class JsonFilePyraStore implements PyraStore {
     if (!run) return false;
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    if (
-      run.ownerId &&
-      run.ownerId !== ownerId &&
-      run.leaseExpiresAt &&
-      run.leaseExpiresAt > nowIso &&
-      isLiveOwner(run.ownerId, run.ownerPid ?? null)
-    ) {
-      return false;
+    if (run.ownerId && run.ownerId !== ownerId) {
+      const existingPid = run.ownerPid ?? null;
+      if (existingPid !== null) {
+        if (isLiveOwner(run.ownerId, existingPid)) return false;
+      } else if (run.leaseExpiresAt && run.leaseExpiresAt > nowIso) {
+        return false;
+      }
     }
     run.ownerId = ownerId;
     run.ownerPid = ownerPid;
@@ -567,8 +645,20 @@ export class JsonFilePyraStore implements PyraStore {
   }
 
   close(): void {
+    if (!this.open) return;
     this.open = false;
-    this.flush();
+    try {
+      this.flush();
+    } finally {
+      if (this.lockPath) {
+        activeJsonLocks.delete(this.lockPath);
+        try {
+          if (fs.existsSync(this.lockPath)) fs.unlinkSync(this.lockPath);
+        } catch {
+          // Ignore unlock cleanup errors
+        }
+      }
+    }
   }
 }
 

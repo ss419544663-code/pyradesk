@@ -453,6 +453,135 @@ describe("Single-Upward Scheduler Invariants & Regression Tests (P0-2, P0-3, P1-
     }
   });
 
+  it("L1, L2, L3: pause keeps lease until drained (S1), cached runtime evicted on lease loss (S2), live PID blocks expired takeover & JSON lock rejects dual open", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pyradesk-l123-"));
+    const bp = buildCustomPyramidBlueprint({
+      name: "L123",
+      goal: "Lease safety invariants",
+      branches: [{ name: "A", tasks: ["a1", "a2", "a3", "a4"] }],
+    });
+
+    const slowDrv = (ms: number): AgentDriver => ({
+      name: "mock",
+      defaultModel: "slow",
+      async execute(input: DriverInput): Promise<DriverOutput> {
+        await sleep(ms);
+        return {
+          envelope: {
+            headline: `Done ${input.node.id}`,
+            summary: "ok",
+            metrics: {},
+            data: {},
+            artifacts: [],
+            blockers: [],
+            confidence: 0.9,
+          },
+          usage: { promptTokens: 2, completionTokens: 2, totalTokens: 4, costUsd: 0, durationMs: ms },
+        };
+      },
+    });
+
+    try {
+      // S1 (L1): A pauses while a1,a2 are in flight -> B MUST be refused until A drains
+      const db1 = path.join(tmpDir, "s1.db");
+      const stA1 = createStore(db1);
+      const sA1 = new PyramidScheduler(stA1);
+      const stB1 = createStore(db1);
+      const sB1 = new PyramidScheduler(stB1);
+      try {
+        const r1 = sA1.createRun({
+          blueprint: bp,
+          maxConcurrency: 2,
+          autoApproveGates: true,
+          driverOverride: slowDrv(320),
+        });
+        await sleep(60);
+        sA1.pauseRun(r1.run.id);
+        assert.throws(() => sB1.resumeRun(r1.run.id), /actively leased/i);
+        await sleep(340); // A drains in-flight a1,a2 and releases lease
+        const startedBeforeB = stA1
+          .getRunSnapshot(r1.run.id)!
+          .events.filter((e) => e.type === "node_started")
+          .map((e) => e.nodeId);
+        assert.deepEqual(startedBeforeB.sort(), ["l3-b1-t1", "l3-b1-t2"]);
+
+        // Now B can cleanly take over remaining nodes
+        sB1.resumeRun(r1.run.id);
+        const done1 = await sB1.waitForRunEnd(r1.run.id, 10_000);
+        assert.equal(done1.run.status, "completed");
+        const allStarted1 = done1.events.filter((e) => e.type === "node_started").map((e) => e.nodeId);
+        assert.equal(allStarted1.length, new Set(allStarted1).size, `Duplicate starts: ${JSON.stringify(allStarted1)}`);
+      } finally {
+        sA1.shutdown();
+        sB1.shutdown();
+        stA1.close();
+        stB1.close();
+      }
+
+      // S2 (L2): After A drains & B acquires lease, A calling resumeRun via cached runtime MUST be refused and evicted
+      const db2 = path.join(tmpDir, "s2.db");
+      const stA2 = createStore(db2);
+      const sA2 = new PyramidScheduler(stA2);
+      const stB2 = createStore(db2);
+      const sB2 = new PyramidScheduler(stB2);
+      try {
+        const r2 = sA2.createRun({
+          blueprint: bp,
+          maxConcurrency: 2,
+          autoApproveGates: true,
+          driverOverride: slowDrv(120),
+        });
+        await sleep(40);
+        sA2.pauseRun(r2.run.id);
+        await sleep(160); // A drained and released lease, but A still has cached runtime
+        sB2.resumeRun(r2.run.id); // B acquires lease
+        assert.throws(() => sA2.resumeRun(r2.run.id), /actively leased/i);
+        const evTypes = stB2.getRunSnapshot(r2.run.id)!.events.map((e) => e.type);
+        assert.ok(evTypes.includes("run_lease_lost"), "Evicted cached runtime must record run_lease_lost");
+        const done2 = await sB2.waitForRunEnd(r2.run.id, 10_000);
+        assert.equal(done2.run.status, "completed");
+      } finally {
+        sA2.shutdown();
+        sB2.shutdown();
+        stA2.close();
+        stB2.close();
+      }
+
+      // L3 (SQLite): Expired lease with LIVE owner PID must still refuse takeover
+      const db3 = path.join(tmpDir, "s3.db");
+      const stA3 = createStore(db3);
+      const sA3 = new PyramidScheduler(stA3);
+      const stB3 = createStore(db3);
+      try {
+        const r3 = sA3.createRun({ blueprint: bp, autoStart: false });
+        // Acquire a lease with negative TTL (already expired timestamp) while owner PID is alive
+        const okA = stA3.tryAcquireRunLease(r3.run.id, sA3.ownerId, process.pid, -5000);
+        assert.equal(okA, true);
+        // Simulate another live PID (different from B, alive via check fn) holding expired lease -> B must be refused
+        const stolen = stB3.tryAcquireRunLease(r3.run.id, "sched_other", process.pid, 15_000, () => true);
+        assert.equal(stolen, false, "Expired lease owned by a live process must NOT be reclaimed");
+      } finally {
+        sA3.shutdown();
+        stA3.close();
+        stB3.close();
+      }
+
+      // L3 (JSON store): Exclusive PID lock file prevents second handle from opening same JSON DB
+      const jsonPath = path.join(tmpDir, "exclusive.json");
+      const j1 = createStore(jsonPath, { forceJson: true });
+      try {
+        assert.throws(() => createStore(jsonPath, { forceJson: true }), /exclusively locked|already exclusively locked/i);
+      } finally {
+        j1.close();
+      }
+      // After close, lock file is removed and reopening succeeds cleanly
+      const j2 = createStore(jsonPath, { forceJson: true });
+      j2.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("P1-8 & P1-4: returns latest 500 events in chronological order for both SQLite and atomic JSON stores", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pyradesk-events-"));
     const bp = buildCustomPyramidBlueprint({

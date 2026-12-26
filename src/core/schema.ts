@@ -147,6 +147,7 @@ export interface RunEvent {
     | "run_paused"
     | "run_resumed"
     | "run_recovered"
+    | "run_lease_lost"
     | "run_completed"
     | "run_failed"
     | "node_queued"
